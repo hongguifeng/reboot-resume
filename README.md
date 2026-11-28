@@ -377,6 +377,48 @@ pkcheck --action-id org.freedesktop.login1.power-off --process "$DSH_PID"; echo 
 替代方案：给该用户配 `NOPASSWD` 的 `systemctl reboot` / `systemctl poweroff`，然后把
 `rebootCommand` 和 `coldBoot.haltCommand` 都改成 `['sudo','-n','systemctl',...]`。
 
+## 重启时其他会话的恢复
+
+重启不只打断发起请求的那个会话：同一进程里其他正在跑的会话也会被打断。插件会为它们各安排一条
+**通用续跑提示**，重启后一起恢复。
+
+"正在运行"的判定来自 `workspace/session-activity`（Agent 注册表、任务注册表、Subagent、Schedule 四个提供方）：
+
+- 会话自己在一个 turn 里（包括正在等审批/等回答）；
+- 会话名下有正在跑的后台任务；
+- 有正在跑的子代理；
+- 正在投递的提醒。
+
+排除项：发起请求的会话（它有自己的续跑）、`target_session` 指定的会话、以及委托出来的子会话
+（子会话属于父 turn，不能独立恢复）。
+
+通用提示词不猜测任务内容，只让被恢复的会话按自己的对话历史接着做，并明确"不要因为这条消息再次重启"：
+
+```text
+[Automatic continuation after reboot / 重启后自动续跑 <id>]
+Another chat restarted this computer through the system_reboot tool, which interrupted the work running
+in this chat as well.
+DeepSeek Harness is running again.
+Reboot reason given by the other chat: ...
+Resume the work that was in progress in this chat before the restart, using this conversation history as
+the source of truth. If nothing was in progress, or it was already finished, reply with one short line and stop.
+Do not call system_reboot again because of this message.
+```
+
+实现方式：每个会话一条独立的计划任务（`target: { kind: 'session', sessionId }`），和主续跑一样落盘到
+`pending.json` 的 `siblings` 里。所以即使启动钩子失败，每条任务仍会在兜底时间自己触发。
+
+配置：
+
+| 字段 | 默认 | 说明 |
+| --- | --- | --- |
+| `resumeOtherSessions` | `true` | 总开关。`false` 时只恢复发起请求的会话。 |
+| `maxOtherSessions` | `5` | 最多恢复几个会话，范围 0–20；`0` 等同于关闭。 |
+| `otherSessionPrompt` | `''` | 追加到每条通用提示词末尾的额外指令。 |
+
+`system_reboot` / `system_cold_boot` 的 `dry_run` 会返回 `otherSessions`（会恢复哪些会话、各自因为什么在忙），
+正式结果里则返回 `otherSessions` 的实际任务 id。给其中一个会话排任务失败不会中止重启，只记日志并跳过。
+
 ## 取消与恢复
 
 - **审批阶段（未开启 allowUnattended 时）**：直接拒绝即可，不会创建计划任务，也不会重启。
@@ -418,6 +460,7 @@ node tools/probe.mjs status --host 192.168.8.x --token <32位token>
 - `lib/xiaomi-cloud.js`：小米账号登录与设备列表（取 `localip` + `token`）。
 - `lib/plug.js`：插座解析（配置 → 缓存 → 云端）、状态与开关。
 - `lib/cold-boot.js`：冷启动前置检查、恢复策略、恢复命令执行。
+- `lib/other-sessions.js`：发现被重启打断的其他会话，生成通用续跑提示词。
 - `tools/probe.mjs`：不进 DSH 也能用的探针（session/login/list/status/on/off）。
 - `test/`：假插座 + 假 Cordis 上下文的协议与流程测试（`node --test test/`）。
 - `cordis.patch.yml`：bundle 的 Loader patch。

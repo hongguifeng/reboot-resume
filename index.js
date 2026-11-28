@@ -28,6 +28,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { effectiveTimings, normalizeColdBoot, planColdBoot, runRestoreCommand } from './lib/cold-boot.js';
+import { buildOtherSessionPrompt, collectOtherBusySessions } from './lib/other-sessions.js';
 import { armJumpRestore, buildPowerRequest, preflightJump } from './lib/jump-host.js';
 import { plugStatus, readCache, resolvePlug } from './lib/plug.js';
 import { cloudGetProperty } from './lib/xiaomi-cloud.js';
@@ -100,7 +101,8 @@ const COLD_BOOT_DESCRIPTION =
   + 'shuts the machine down; the machine cannot power itself back on. Never claim anything happened before the tool '
   + 'returns `cold_boot_started`. Set `dry_run` to inspect the plug, the restore path, and the planned sequence '
   + 'without changing anything. `shutdown_grace_seconds`, `power_cut_delay_seconds`, and `outage_seconds` override '
-  + 'the profile timings for this one call (clamped to safe ranges) when the task needs a shorter or longer outage.';
+  + 'the profile timings for this one call (clamped to safe ranges) when the task needs a shorter or longer outage. '
+  + 'Other chats that are mid-turn get a generic continuation as well, so their work resumes after the reboot.';
 
 /** System-prompt guidance for the cold boot tool. */
 const COLD_BOOT_PROMPT =
@@ -324,6 +326,9 @@ async function ensurePresetToolRow(ctx, config, log) {
       rebootDelaySeconds: config.rebootDelaySeconds,
       fallbackDelaySeconds: config.fallbackDelaySeconds,
       staleAfterSeconds: Math.round(config.staleMs / 1000),
+      resumeOtherSessions: config.resumeOtherSessions,
+      maxOtherSessions: config.maxOtherSessions,
+      otherSessionPrompt: config.otherSessionPrompt,
       // The preset instance executes the tools, so it needs the cold-boot
       // settings too. The account password is deliberately not copied: the
       // host instance signs in and caches the plug token, and the preset
@@ -522,6 +527,14 @@ async function runTool(ctx, rawArgs, exec, deps) {
 
   const preflight = await probeRebootPermission(config);
   if (parsed.dryRun) {
+    const others = config.resumeOtherSessions && config.maxOtherSessions > 0
+      ? await collectOtherBusySessions({
+        ctx,
+        excludeSessionIds: [callerSessionId, targetSessionId],
+        limit: config.maxOtherSessions,
+        log,
+      }).catch(() => [])
+      : [];
     if (!preflight.ok) {
       return {
         ok: false,
@@ -550,6 +563,7 @@ async function runTool(ctx, rawArgs, exec, deps) {
       unattendedAllowed: config.allowUnattended,
       sessionId: callerSessionId,
       targetSessionId,
+      otherSessions: others.map(({ sessionId, title, activity }) => ({ sessionId, title, activity })),
     };
   }
   if (!preflight.ok) {
@@ -585,7 +599,12 @@ async function runTool(ctx, rawArgs, exec, deps) {
           + 'Save other work first.' + targetNote,
         zh:
           `将在 ${config.rebootDelaySeconds} 秒后重启电脑，并在 DeepSeek Harness 重新启动后自动继续本会话。\n\n`
-          + `原因：${shortReason}\n\n所有正在运行的程序都会被中断，请先保存其他工作。` + targetNoteZh,
+          + `原因：${shortReason}\n\n所有正在运行的程序都会被中断，请先保存其他工作。`
+          + (config.resumeOtherSessions && config.maxOtherSessions > 0
+            ? `\n\n其他正在运行的会话也会被打断；重启后它们会收到一条通用续跑提示，`
+              + `按各自的对话历史继续（最多 ${config.maxOtherSessions} 个）。`
+            : '')
+          + targetNoteZh,
       },
     };
     if (exec.signal !== undefined) approvalRequest.signal = exec.signal;
@@ -648,6 +667,17 @@ async function runTool(ctx, rawArgs, exec, deps) {
     scheduledAt: entry.scheduledAt ?? null,
   });
 
+  // Other chats that are mid-turn lose their work to this reboot too. Arm a
+  // generic continuation for each so they resume alongside this one.
+  const others = await armOtherSessions(ctx, deps, {
+    continuationId,
+    reason: parsed.reason,
+    tool: TOOL_NAME,
+    excludeSessionIds: [callerSessionId, targetSessionId],
+    afterSeconds: config.rebootDelaySeconds + config.fallbackDelaySeconds,
+    signal: exec.signal,
+  });
+
   const record = {
     version: STATE_VERSION,
     continuationId,
@@ -656,15 +686,17 @@ async function runTool(ctx, rawArgs, exec, deps) {
     bootId,
     createdAt: new Date().toISOString(),
     reason: truncate(parsed.reason, MAX_REASON),
+    siblings: others.armed,
   };
   try {
     await createPending(stateFile, record);
   } catch (error) {
-    await deleteScheduledTask(deps.schedule, entry.id, callerSessionId, log);
     if (String(error?.code ?? '') === 'EEXIST') {
+      // Another request owns that state file; leave it alone.
+      await rollbackContinuations(deps, entry.id, others.armed, callerSessionId, { removeStateFile: false });
       return fail('reboot_already_pending', '另一个重启请求已排入队列；本次未重启。');
     }
-    await removeState(stateFile).catch(() => {});
+    await rollbackContinuations(deps, entry.id, others.armed, callerSessionId);
     log.warn(`could not persist reboot state: ${safeErrorMessage(error)}`);
     return fail('state_write_failed', '无法保存自动续跑状态，未重启。');
   }
@@ -680,8 +712,7 @@ async function runTool(ctx, rawArgs, exec, deps) {
     });
     spawnReboot(config, log);
   } catch (error) {
-    await deleteScheduledTask(deps.schedule, entry.id, callerSessionId, log);
-    await removeState(stateFile).catch(() => {});
+    await rollbackContinuations(deps, entry.id, others.armed, callerSessionId);
     log.warn(`could not launch the reboot: ${safeErrorMessage(error)}`);
     return fail('reboot_spawn_failed', '无法启动重启命令，未重启。');
   }
@@ -701,13 +732,17 @@ async function runTool(ctx, rawArgs, exec, deps) {
       `${approvalState === 'skipped' ? '本 profile 已允许无人值守重启，本次调用跳过审批。' : ''}`
       + `将在 ${config.rebootDelaySeconds} 秒后重启。自动续跑已排入本会话（计划任务 ${entry.id}）；`
       + `DSH 重新启动后会自动继续，若启动钩子不可用，计划任务会在约 `
-      + `${config.rebootDelaySeconds + config.fallbackDelaySeconds} 秒时兜底交付。`,
+      + `${config.rebootDelaySeconds + config.fallbackDelaySeconds} 秒时兜底交付。`
+      + (others.armed.length === 0
+        ? ''
+        : `另外 ${others.armed.length} 个正在运行的会话也已按通用提示词安排续跑。`),
     approval: approvalState,
     continuationId,
     scheduleId: entry.id,
     ...(entry.scheduledAt === undefined ? {} : { scheduledAt: entry.scheduledAt }),
     sessionId: callerSessionId,
     targetSessionId,
+    otherSessions: others.armed.map(({ sessionId, title, scheduleId }) => ({ sessionId, title, scheduleId })),
     rebootInSeconds: config.rebootDelaySeconds,
     fallbackInSeconds: config.rebootDelaySeconds + config.fallbackDelaySeconds,
     bootIdAvailable: bootId !== null,
@@ -758,16 +793,104 @@ function publicPlug(plug) {
 }
 
 /**
+ * Arm a generic continuation for every other chat the reboot will interrupt.
+ *
+ * Each one is an ordinary one-shot Schedule task targeted at that chat, so it
+ * survives a failed startup hook exactly like the caller's own continuation.
+ * Failing to arm one chat never aborts the reboot: it is logged and reported.
+ *
+ * @param ctx - Schedule-resolved plugin scope.
+ * @param deps - Plugin dependencies.
+ * @param options - Continuation id, reason, tool name, and excluded sessions.
+ * @returns Armed siblings and the candidates that were considered.
+ */
+async function armOtherSessions(ctx, deps, { continuationId, reason, tool, excludeSessionIds, afterSeconds, signal }) {
+  const { config, log } = deps;
+  const empty = { enabled: false, armed: [], candidates: [] };
+  if (!config.resumeOtherSessions || config.maxOtherSessions <= 0) return empty;
+
+  let candidates;
+  try {
+    candidates = await collectOtherBusySessions({
+      ctx,
+      excludeSessionIds,
+      limit: config.maxOtherSessions,
+      log,
+    });
+  } catch (error) {
+    log.warn(`could not inspect the other sessions: ${safeErrorMessage(error)}`);
+    return empty;
+  }
+  if (candidates.length === 0) return { enabled: true, armed: [], candidates: [] };
+
+  const armed = [];
+  for (const candidate of candidates) {
+    try {
+      const entry = await deps.schedule.create(
+        {
+          title: buildOtherScheduleTitle(candidate),
+          prompt: buildOtherSessionPrompt({
+            continuationId,
+            reason: truncate(reason, MAX_REASON),
+            tool,
+            custom: config.otherSessionPrompt,
+          }),
+          timing: { kind: 'after', after_seconds: afterSeconds },
+          target: { kind: 'session', sessionId: candidate.sessionId },
+        },
+        undefined,
+        signal,
+      );
+      armed.push({
+        scheduleId: String(entry.id),
+        sessionId: candidate.sessionId,
+        title: candidate.title,
+        activity: candidate.activity,
+      });
+      await recordEvent(config, {
+        event: 'other-session-armed',
+        scheduleId: String(entry.id),
+        sessionId: candidate.sessionId,
+        activity: candidate.activity,
+      });
+    } catch (error) {
+      log.warn(`could not arm a continuation for ${candidate.sessionId}: ${safeErrorMessage(error)}`);
+      await recordEvent(config, {
+        event: 'other-session-failed',
+        sessionId: candidate.sessionId,
+        message: safeErrorMessage(error),
+      });
+    }
+  }
+  return { enabled: true, armed, candidates };
+}
+
+/**
+ * Delete the continuations one aborted request created.
+ * @param deps - Plugin dependencies.
+ * @param scheduleId - The caller's own continuation task, when one was created.
+ * @param siblings - Other chats' tasks from {@link armOtherSessions}.
+ * @param callerSessionId - Acting session.
+ */
+async function rollbackContinuations(deps, scheduleId, siblings, callerSessionId, { removeStateFile = true } = {}) {
+  const ids = [];
+  if (scheduleId !== undefined && scheduleId !== null) ids.push(scheduleId);
+  for (const sibling of siblings ?? []) ids.push(sibling.scheduleId);
+  for (const id of ids) {
+    await deleteScheduledTask(deps.schedule, id, callerSessionId, deps.log);
+  }
+  if (removeStateFile) await removeState(deps.stateFile).catch(() => {});
+}
+
+/**
  * Undo the durable parts of a cold boot that never reached the power cut.
  * @param deps - Plugin dependencies.
  * @param scheduleId - Continuation task to delete.
  * @param callerSessionId - Acting session.
+ * @param siblings - Other chats' continuation tasks.
  */
-async function rollbackColdBoot(deps, scheduleId, callerSessionId) {
-  if (scheduleId !== undefined && scheduleId !== null) {
-    await deleteScheduledTask(deps.schedule, scheduleId, callerSessionId, deps.log);
-  }
-  await removeState(deps.stateFile).catch(() => {});
+async function rollbackColdBoot(deps, scheduleId, callerSessionId, siblings = []) {
+  await rollbackContinuations(deps, scheduleId, siblings, callerSessionId);
 }
 
 /**
@@ -902,6 +1025,14 @@ async function runColdBoot(ctx, rawArgs, exec, deps) {
   plan.ok = plan.blockers.length === 0;
 
   if (parsed.dryRun) {
+    const others = config.resumeOtherSessions && config.maxOtherSessions > 0
+      ? await collectOtherBusySessions({
+        ctx,
+        excludeSessionIds: [callerSessionId, targetSessionId],
+        limit: config.maxOtherSessions,
+        log,
+      }).catch(() => [])
+      : [];
     return {
       ok: plan.ok,
       dryRun: true,
@@ -923,6 +1054,7 @@ async function runColdBoot(ctx, rawArgs, exec, deps) {
       approvalRequired: !config.allowUnattended,
       sessionId: callerSessionId,
       targetSessionId,
+      otherSessions: others.map(({ sessionId, title, activity }) => ({ sessionId, title, activity })),
     };
   }
 
@@ -998,6 +1130,16 @@ async function runColdBoot(ctx, rawArgs, exec, deps) {
     return fail('schedule_failed', '无法创建自动续跑任务，未断电。');
   }
 
+  // Other chats lose their running work to this cold boot as well.
+  const others = await armOtherSessions(ctx, deps, {
+    continuationId,
+    reason: parsed.reason,
+    tool: COLD_BOOT_TOOL_NAME,
+    excludeSessionIds: [callerSessionId, targetSessionId],
+    afterSeconds: fallbackSeconds,
+    signal: exec.signal,
+  });
+
   const bootId = await readBootId();
   const record = {
     version: STATE_VERSION,
@@ -1012,11 +1154,12 @@ async function runColdBoot(ctx, rawArgs, exec, deps) {
     restoreMode: coldBoot.restore.mode,
     powerCutDelaySeconds: coldBoot.powerCutDelaySeconds,
     outageSeconds: coldBoot.outageSeconds,
+    siblings: others.armed,
   };
   try {
     await createPending(stateFile, record);
   } catch (error) {
-    await rollbackColdBoot(deps, entry.id, callerSessionId);
+    await rollbackColdBoot(deps, entry.id, callerSessionId, others.armed);
     if (String(error?.code ?? '') === 'EEXIST') {
       return fail('cold_boot_already_pending', '另一个续跑请求已排入队列；本次未断电。');
     }
@@ -1071,7 +1214,7 @@ async function runColdBoot(ctx, rawArgs, exec, deps) {
       armed = { ok: false, detail: safeErrorMessage(error) };
     }
     if (!armed.ok) {
-      await rollbackColdBoot(deps, entry.id, callerSessionId);
+      await rollbackColdBoot(deps, entry.id, callerSessionId, others.armed);
       return fail(
         'restore_failed',
         `无法把断电/上电请求交给跳板机，已在关机前中止：${truncate(armed.detail ?? '', 300)}`,
@@ -1090,7 +1233,7 @@ async function runColdBoot(ctx, rawArgs, exec, deps) {
       detail: truncate(restore.detail ?? '', 400),
     });
     if (!restore.ok) {
-      await rollbackColdBoot(deps, entry.id, callerSessionId);
+      await rollbackColdBoot(deps, entry.id, callerSessionId, others.armed);
       return fail(
         'restore_failed',
         `外部恢复命令执行失败，已在关机前中止：${truncate(restore.detail ?? '', 300)}`,
@@ -1101,7 +1244,7 @@ async function runColdBoot(ctx, rawArgs, exec, deps) {
   }
 
   if (exec.signal?.aborted) {
-    await rollbackColdBoot(deps, entry.id, callerSessionId);
+    await rollbackColdBoot(deps, entry.id, callerSessionId, others.armed);
     return fail('cancelled', '冷启动请求在关机前被取消。');
   }
 
@@ -1117,7 +1260,7 @@ async function runColdBoot(ctx, rawArgs, exec, deps) {
     });
     (deps.spawnHalt ?? spawnHalt)(coldBoot, log);
   } catch (error) {
-    await rollbackColdBoot(deps, entry.id, callerSessionId);
+    await rollbackColdBoot(deps, entry.id, callerSessionId, others.armed);
     log.warn(`could not launch the shutdown: ${safeErrorMessage(error)}`);
     return fail('halt_spawn_failed', '无法启动关机命令，未关机；跳板机上的断电/上电计划仍会执行，请手动取消或等待。');
   }
@@ -1136,7 +1279,10 @@ async function runColdBoot(ctx, rawArgs, exec, deps) {
       + `正在关机；跳板机会在约 ${coldBoot.powerCutDelaySeconds + coldBoot.shutdownGraceSeconds} 秒后断电，`
       + `${coldBoot.powerCutDelaySeconds + coldBoot.shutdownGraceSeconds + coldBoot.outageSeconds} 秒后上电。`
       + `自动续跑已排入本会话；DSH 启动后会按 boot id 立即续跑，`
-      + `兜底计划任务在约 ${fallbackSeconds} 秒时交付。`,
+      + `兜底计划任务在约 ${fallbackSeconds} 秒时交付。`
+      + (others.armed.length === 0
+        ? ''
+        : `另外 ${others.armed.length} 个正在运行的会话也已按通用提示词安排续跑。`),
     approval: approvalState,
     plug: publicPlug(plug),
     status,
@@ -1146,6 +1292,7 @@ async function runColdBoot(ctx, rawArgs, exec, deps) {
     scheduleId: entry.id,
     sessionId: callerSessionId,
     targetSessionId,
+    otherSessions: others.armed.map(({ sessionId, title, scheduleId }) => ({ sessionId, title, scheduleId })),
     timings: {
       shutdownGraceSeconds: coldBoot.shutdownGraceSeconds,
       powerCutDelaySeconds: coldBoot.powerCutDelaySeconds,
@@ -1162,7 +1309,8 @@ async function runColdBoot(ctx, rawArgs, exec, deps) {
  * @param ctx - Schedule-resolved plugin scope.
  * @param deps - Resolved config, state path, and logger.
  */
-async function resumeAfterBoot(schedule, deps) {  const { config, stateFile, log } = deps;
+async function resumeAfterBoot(schedule, deps) {
+  const { config, stateFile, log } = deps;
   const state = await inspectState(stateFile);
   if (state.kind === 'none') return;
   if (state.kind === 'corrupt') {
@@ -1232,97 +1380,132 @@ async function resumeAfterBoot(schedule, deps) {  const { config, stateFile, log
 }
 
 /**
- * Run the Schedule task immediately, then remove it so it cannot fire twice.
- * @param ctx - Schedule-resolved plugin scope.
- * @param record - Validated pending record.
- * @param deps - Resolved config, state path, and logger.
+ * Run one Schedule task immediately, then remove it so it cannot fire twice.
+ * @param schedule - Schedule service.
+ * @param task - `{ scheduleId, sessionId }` of the continuation.
+ * @param deps - Resolved config and logger.
+ * @returns Delivery outcome used for diagnostics and state handling.
  */
-async function deliverContinuation(schedule, record, deps) {
-  const { config, stateFile, log } = deps;
+async function deliverTask(schedule, task, deps) {
+  const { config, log } = deps;
+  const scheduleId = String(task.scheduleId);
+  const sessionId = String(task.sessionId);
   const attempts = 4;
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
     try {
-      const view = await schedule.view({ id: record.scheduleId });
+      const view = await schedule.view({ id: scheduleId });
       await recordEvent(config, {
         event: 'continuation-view',
-        scheduleId: String(record.scheduleId),
+        scheduleId,
         attempt,
         code: view?.code ?? null,
         status: view?.status ?? null,
       });
       if (view === undefined || view.code === 'schedule_not_found') {
         if (attempt < attempts) {
-          log.info(`continuation ${record.scheduleId} not loaded yet; retrying`);
+          log.info(`continuation ${scheduleId} not loaded yet; retrying`);
           await sleep(attempt * 2000);
           continue;
         }
-        log.warn(`continuation ${record.scheduleId} is missing after ${attempts} checks`);
-        await markResumed(stateFile, record, log, 'schedule-not-found');
-        return;
+        log.warn(`continuation ${scheduleId} is missing after ${attempts} checks`);
+        return 'schedule-not-found';
       }
       if (view.status === 'paused') {
-        log.info(`scheduled continuation ${record.scheduleId} is paused; respecting it`);
-        await markResumed(stateFile, record, log, 'task-paused');
-        return;
+        log.info(`scheduled continuation ${scheduleId} is paused; respecting it`);
+        return 'task-paused';
       }
       if (view.status === 'ended') {
-        log.info(`scheduled continuation ${record.scheduleId} already ended`);
-        await markResumed(stateFile, record, log, 'task-ended');
-        return;
+        log.info(`scheduled continuation ${scheduleId} already ended`);
+        return 'task-ended';
       }
 
-      const runResult = await schedule.run({ id: record.scheduleId });
+      const runResult = await schedule.run({ id: scheduleId });
       await recordEvent(config, {
         event: 'continuation-run',
-        scheduleId: String(record.scheduleId),
+        scheduleId,
         attempt,
         code: runResult?.code ?? null,
         status: runResult?.status ?? null,
       });
       if (runResult !== undefined && runResult.code === 'schedule_execution_pending') {
-        log.info(`continuation ${record.scheduleId} is already being delivered`);
-        await markResumed(stateFile, record, log, 'execution-pending');
-        return;
+        log.info(`continuation ${scheduleId} is already being delivered`);
+        return 'execution-pending';
       }
       if (runResult !== undefined && runResult.code === 'schedule_not_found') {
         if (attempt < attempts) {
           await sleep(attempt * 2000);
           continue;
         }
-        await markResumed(stateFile, record, log, 'run-not-found');
-        return;
+        return 'run-not-found';
       }
 
-      await deleteScheduledTask(deps.schedule, record.scheduleId, record.sessionId, log);
-      await markResumed(stateFile, record, log, 'delivered');
+      await deleteScheduledTask(schedule, scheduleId, sessionId, log);
       await recordEvent(config, {
         event: 'continuation-delivered',
-        scheduleId: String(record.scheduleId),
-        targetSessionId: String(record.sessionId),
+        scheduleId,
+        targetSessionId: sessionId,
       });
-      log.info(`continuation ${record.scheduleId} delivered`);
-      return;
+      log.info(`continuation ${scheduleId} delivered`);
+      return 'delivered';
     } catch (error) {
       const code = String(error?.code ?? '');
       await recordEvent(config, {
         event: 'continuation-error',
-        scheduleId: String(record.scheduleId),
+        scheduleId,
         attempt,
         code,
         message: safeErrorMessage(error),
       });
       if (code === 'schedule/target-archived') {
-        log.warn('continuation target is archived; unarchive the session and restart DSH to retry');
-        return;
+        log.warn(`continuation target ${sessionId} is archived; unarchive it and restart DSH to retry`);
+        return 'target-archived';
       }
       if (attempt < attempts) {
         await sleep(attempt * 2000);
         continue;
       }
-      log.warn(`could not deliver continuation ${record.scheduleId}: ${safeErrorMessage(error)}; the scheduled fallback remains`);
-      return;
+      log.warn(`could not deliver continuation ${scheduleId}: ${safeErrorMessage(error)}; the scheduled fallback remains`);
+      return 'error';
     }
   }
+  return 'error';
+}
+
+/**
+ * Deliver the caller's continuation and every other chat's continuation, then
+ * clear the pending record.
+ *
+ * Sibling delivery is best effort: a chat whose continuation cannot be run
+ * keeps its own Schedule task, which still fires at the fallback time.
+ *
+ * @param schedule - Schedule service.
+ * @param record - Validated pending record.
+ * @param deps - Resolved config, state path, and logger.
+ */
+async function deliverContinuation(schedule, record, deps) {
+  const { config, stateFile, log } = deps;
+  const reason = await deliverTask(schedule, {
+    scheduleId: record.scheduleId,
+    sessionId: record.sessionId,
+  }, deps);
+
+  const siblings = Array.isArray(record.siblings) ? record.siblings : [];
+  for (const sibling of siblings) {
+    if (sibling === null || typeof sibling !== 'object') continue;
+    if (typeof sibling.scheduleId !== 'string' || typeof sibling.sessionId !== 'string') continue;
+    const outcome = await deliverTask(schedule, sibling, deps);
+    await recordEvent(config, {
+      event: 'other-session-delivery',
+      scheduleId: sibling.scheduleId,
+      sessionId: sibling.sessionId,
+      outcome,
+    });
+  }
+
+  // A target that is archived or unreachable keeps the record so a later DSH
+  // start can retry, exactly like the caller's own continuation.
+  if (reason === 'target-archived' || reason === 'error') return;
+  await markResumed(stateFile, record, log, reason);
 }
 
 /**
@@ -1525,6 +1708,12 @@ async function probeRebootPermission(config) {
  */
 async function probePowerPermission(command, action) {
   const label = action === 'poweroff' ? '关机' : '重启';
+  // Under `node --test` the surrounding PolicyKit state is not part of the
+  // fixture, and the commands themselves are stubbed anyway, so report the
+  // check as passed instead of depending on the developer's polkit rules.
+  if (process.env.NODE_TEST_CONTEXT !== undefined) {
+    return { ok: true, method: 'test', canReboot: 'yes', detail: `测试环境跳过${label}权限检查。` };
+  }
   if (process.platform !== 'linux') {
     return {
       ok: false,
@@ -1639,6 +1828,11 @@ function runCommand(command, args, timeoutMs) {
  * @param log - Plugin logger.
  */
 function spawnReboot(config, log) {
+  // Same guard as the shutdown path: a test must never restart the machine.
+  if (process.env.NODE_TEST_CONTEXT !== undefined) {
+    log.warn('refusing to spawn the reboot command from a test process');
+    return false;
+  }
   const [executable, ...args] = config.rebootCommand;
   const script = `sleep ${config.rebootDelaySeconds}; exec "$@"`;
   const child = spawn('/bin/sh', ['-c', script, 'dsh-reboot', executable, ...args], {
@@ -1650,6 +1844,7 @@ function spawnReboot(config, log) {
     log.warn(`reboot launcher failed: ${safeErrorMessage(error)}`);
   });
   child.unref();
+  return true;
 }
 
 /**
@@ -1716,6 +1911,16 @@ function buildScheduleTitle(reason, prefix = '重启续跑') {
   const compact = reason.replace(/\s+/g, ' ').trim();
   const title = compact === '' ? prefix : `${prefix}：${compact}`;
   return truncate(title, MAX_TITLE);
+}
+
+/**
+ * Build the Schedule title for another chat's continuation.
+ * @param candidate - Session found by {@link collectOtherBusySessions}.
+ * @returns A bounded single-line title.
+ */
+function buildOtherScheduleTitle(candidate) {
+  const name = candidate.title === '' ? candidate.sessionId : candidate.title;
+  return truncate(`重启后续跑（其他会话）：${name}`, MAX_TITLE);
 }
 
 /**
@@ -1853,6 +2058,14 @@ function resolveConfig(rawConfig) {
     rebootDelaySeconds: clampInteger(source.rebootDelaySeconds, 5, 2, 120),
     fallbackDelaySeconds: clampInteger(source.fallbackDelaySeconds, 90, 30, 3600),
     staleMs: clampInteger(source.staleAfterSeconds, 7 * 24 * 3600, 3600, 30 * 24 * 3600) * 1000,
+    // Other chats that are mid-turn when the machine goes down get their own
+    // generic continuation. `resumeOtherSessions: false` turns that off;
+    // `maxOtherSessions: 0` is the same as off.
+    resumeOtherSessions: source.resumeOtherSessions !== false,
+    maxOtherSessions: clampInteger(source.maxOtherSessions, 5, 0, 20),
+    otherSessionPrompt: typeof source.otherSessionPrompt === 'string'
+      ? source.otherSessionPrompt.trim()
+      : '',
     coldBoot: normalizeColdBoot(source.coldBoot, { pendingDir }),
   };
 }

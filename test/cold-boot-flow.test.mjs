@@ -84,7 +84,7 @@ function startFakePlug({ token, power = 'on' }) {
  * Build the fake Cordis context the plugin understands.
  * @returns Context handle exposing registered tools and created tasks.
  */
-function createContext() {
+function createContext({ agents = [], activity = {}, withWaterfall = true } = {}) {
   const tools = new Map();
   const sections = new Map();
   const tasks = [];
@@ -135,9 +135,15 @@ function createContext() {
       if (name === 'approval') {
         return { request: async () => 'allowed-once' };
       }
+      if (name === 'agents') {
+        return { list: () => agents };
+      }
       return undefined;
     },
   };
+  if (withWaterfall) {
+    context.waterfall = async (_event, request) => activity[request.sessionId] ?? [];
+  }
   return { context, tools, tasks, sections };
 }
 
@@ -145,7 +151,7 @@ function createContext() {
  * Run one test body with a fake plug and a temporary state directory.
  * @param callback - Receives the fake plug, state directory, and context handle.
  */
-async function withRig(callback) {
+async function withRig(callback, options = {}) {
   const fake = await startFakePlug({ token: TOKEN });
   const pendingDir = await fs.mkdtemp(path.join(os.tmpdir(), 'reboot-resume-cold-'));
   await fs.writeFile(
@@ -163,7 +169,7 @@ async function withRig(callback) {
     { mode: 0o600 },
   );
   try {
-    await callback({ fake, pendingDir, ...createContext() });
+    await callback({ fake, pendingDir, ...createContext(options) });
   } finally {
     await fake.close();
     await fs.rm(pendingDir, { recursive: true, force: true });
@@ -177,9 +183,28 @@ async function withRig(callback) {
  * @param coldBoot - Raw cold-boot configuration.
  * @returns Registered tools by name.
  */
-function loadPlugin({ context, pendingDir, coldBoot, allowUnattended = true }) {
-  apply(context, { toolOnly: true, pendingDir, allowUnattended, coldBoot });
+function loadPlugin({ context, pendingDir, coldBoot, allowUnattended = true, reboot = false, extra = {} }) {
+  const config = { toolOnly: true, pendingDir, allowUnattended, coldBoot, ...extra };
+  if (reboot) {
+    config.rebootCommand = ['/bin/true'];
+    config.rebootDelaySeconds = 2;
+    config.fallbackDelaySeconds = 30;
+  }
+  apply(context, config);
   return context.tools;
+}
+
+/**
+ * Build one fake live Agent for the registry.
+ * @param options - Session id and lifecycle status.
+ * @returns Fake agent.
+ */
+function fakeAgent({ id, status = 'running' }) {
+  return {
+    id,
+    status,
+    session: { id, header: {}, projection: () => undefined },
+  };
 }
 
 test('dry run reports readiness and leaves the plug on', async () => {
@@ -237,6 +262,164 @@ test('cold boot schedules the continuation, arms restore, then cuts power', asyn
     assert.equal(record.powerCutDelaySeconds, 30);
     assert.equal(record.plug.tokenConfigured, true);
     assert.equal(record.plug.host, '127.0.0.1');
+  });
+});
+
+test('a reboot arms a generic continuation for other busy chats', async () => {
+  await withRig(async ({ pendingDir, context, tasks }) => {
+    loadPlugin({
+      context,
+      pendingDir,
+      reboot: true,
+      coldBoot: { enabled: false },
+      extra: { resumeOtherSessions: true, maxOtherSessions: 5 },
+    });
+    const tool = context.tools.get('system_reboot');
+    const result = await tool.execute({ reason: '换内核' }, { agent: { session: { id: 'me' } } });
+
+    assert.equal(result.ok, true);
+    assert.equal(result.code, 'reboot_scheduled');
+    // One task for the caller, one for the other chat.
+    assert.equal(tasks.length, 2);
+    const other = tasks.find((task) => task.target.sessionId === 'other');
+    assert.ok(other !== undefined, 'the other chat must get a task');
+    assert.match(other.title, /其他会话/);
+    assert.match(other.prompt, /Another chat restarted this computer/);
+    assert.match(other.prompt, /Do not call system_reboot again/);
+    assert.equal(other.timing.after_seconds, 2 + 30);
+
+    const record = JSON.parse(await fs.readFile(path.join(pendingDir, 'pending.json'), 'utf8'));
+    assert.equal(record.siblings.length, 1);
+    assert.equal(record.siblings[0].sessionId, 'other');
+    assert.equal(result.otherSessions[0].sessionId, 'other');
+  }, {
+    agents: [fakeAgent({ id: 'me' }), fakeAgent({ id: 'other' }), fakeAgent({ id: 'idle', status: 'idle' })],
+    activity: { me: [{ kind: 'turn' }], other: [{ kind: 'job', items: [{ id: 'j1' }] }] },
+  });
+});
+
+test('resumeOtherSessions: false keeps the reboot single-session', async () => {
+  await withRig(async ({ pendingDir, context, tasks }) => {
+    loadPlugin({
+      context,
+      pendingDir,
+      reboot: true,
+      coldBoot: { enabled: false },
+      extra: { resumeOtherSessions: false },
+    });
+    const tool = context.tools.get('system_reboot');
+    const result = await tool.execute({ reason: '换内核' }, { agent: { session: { id: 'me' } } });
+
+    assert.equal(result.ok, true);
+    assert.equal(tasks.length, 1);
+    const record = JSON.parse(await fs.readFile(path.join(pendingDir, 'pending.json'), 'utf8'));
+    assert.deepEqual(record.siblings, []);
+  }, {
+    agents: [fakeAgent({ id: 'me' }), fakeAgent({ id: 'other' })],
+    activity: { other: [{ kind: 'turn' }] },
+  });
+});
+
+test('maxOtherSessions caps how many chats are resumed', async () => {
+  await withRig(async ({ pendingDir, context, tasks }) => {
+    loadPlugin({
+      context,
+      pendingDir,
+      reboot: true,
+      coldBoot: { enabled: false },
+      extra: { resumeOtherSessions: true, maxOtherSessions: 1 },
+    });
+    const tool = context.tools.get('system_reboot');
+    await tool.execute({ reason: '换内核' }, { agent: { session: { id: 'me' } } });
+    assert.equal(tasks.length, 2);
+  }, {
+    agents: ['me', 'a', 'b', 'c'].map((id) => fakeAgent({ id })),
+    activity: { a: [{ kind: 'turn' }], b: [{ kind: 'turn' }], c: [{ kind: 'turn' }] },
+  });
+});
+
+test('the dry run lists other chats without arming anything', async () => {
+  await withRig(async ({ pendingDir, context, tasks }) => {
+    loadPlugin({
+      context,
+      pendingDir,
+      reboot: true,
+      coldBoot: { enabled: false },
+      extra: { resumeOtherSessions: true },
+    });
+    const tool = context.tools.get('system_reboot');
+    const result = await tool.execute(
+      { reason: '换内核', dry_run: true },
+      { agent: { session: { id: 'me' } } },
+    );
+
+    assert.equal(result.dryRun, true);
+    assert.equal(result.otherSessions.length, 1);
+    assert.equal(result.otherSessions[0].sessionId, 'other');
+    assert.equal(tasks.length, 0);
+    await assert.rejects(() => fs.access(path.join(pendingDir, 'pending.json')));
+  }, {
+    agents: [fakeAgent({ id: 'me' }), fakeAgent({ id: 'other' })],
+    activity: { other: [{ kind: 'subagent', items: [{ id: 's1' }] }] },
+  });
+});
+
+test('a cold boot arms the other chats too', async () => {
+  await withRig(async ({ pendingDir, context, tasks }) => {
+    loadPlugin({
+      context,
+      pendingDir,
+      coldBoot: {
+        enabled: true,
+        haltCommand: ['/bin/true'],
+        restore: { mode: 'command', command: ['/bin/true'] },
+        outageSeconds: 20,
+      },
+      extra: { resumeOtherSessions: true, maxOtherSessions: 5 },
+    });
+    const tool = context.tools.get('system_cold_boot');
+    const result = await tool.execute({ reason: 'PCIe 重新枚举' }, { agent: { session: { id: 'me' } } });
+
+    assert.equal(result.ok, true);
+    assert.equal(tasks.length, 2);
+    const other = tasks.find((task) => task.target.sessionId === 'other');
+    assert.match(other.prompt, /Another chat cold-booted this computer/);
+    assert.match(other.prompt, /冷启动后自动续跑/);
+    // Cold boot: grace 5 + cut 30 + outage 20 + fallback 90.
+    assert.equal(other.timing.after_seconds, 5 + 30 + 20 + 90);
+
+    const record = JSON.parse(await fs.readFile(path.join(pendingDir, 'pending.json'), 'utf8'));
+    assert.equal(record.siblings.length, 1);
+    assert.equal(result.otherSessions.length, 1);
+  }, {
+    agents: [fakeAgent({ id: 'me' }), fakeAgent({ id: 'other' })],
+    activity: { other: [{ kind: 'turn' }] },
+  });
+});
+
+test('a failed cold boot rolls back the other chats as well', async () => {
+  await withRig(async ({ pendingDir, context, tasks }) => {
+    loadPlugin({
+      context,
+      pendingDir,
+      coldBoot: {
+        enabled: true,
+        haltCommand: ['/bin/true'],
+        restore: { mode: 'command', command: ['/bin/false'] },
+        outageSeconds: 20,
+      },
+      extra: { resumeOtherSessions: true },
+    });
+    const tool = context.tools.get('system_cold_boot');
+    const result = await tool.execute({ reason: '失败回滚' }, { agent: { session: { id: 'me' } } });
+
+    assert.equal(result.ok, false);
+    assert.equal(result.code, 'restore_failed');
+    assert.equal(tasks.length, 0, 'every continuation must be deleted');
+    await assert.rejects(() => fs.access(path.join(pendingDir, 'pending.json')));
+  }, {
+    agents: [fakeAgent({ id: 'me' }), fakeAgent({ id: 'other' })],
+    activity: { other: [{ kind: 'turn' }] },
   });
 });
 

@@ -24,6 +24,15 @@
         # Safety net if the boot-id fast path cannot run: the scheduled task
         # delivers the continuation this long after the reboot request.
         fallbackDelaySeconds: 90
+        # A reboot also interrupts the turns of other chats. Arm a generic
+        # continuation for each of them too (busy = running turn, background
+        # job, subagent, or a reminder being delivered). `false` disables it;
+        # `maxOtherSessions: 0` is the same as disabling.
+        resumeOtherSessions: true
+        maxOtherSessions: 5
+        # Optional extra instruction appended to every other chat's generic
+        # continuation prompt.
+        otherSessionPrompt: ''
         # Cold boot: cut mains power through a Wi-Fi smart plug, then let the
         # machine start from a true cold state. The machine cannot power itself
         # back on, so a restore path is required before anything is switched.
