@@ -33,6 +33,12 @@
         # Optional extra instruction appended to every other chat's generic
         # continuation prompt.
         otherSessionPrompt: ''
+        # A goal's durable state survives a restart, but its automatic
+        # continuation is process-local and is disarmed by the session-start
+        # edge. When true, the continuation prompt tells the resumed model to
+        # rearm an active goal through `update_goal`. `false` leaves goals
+        # disarmed after a restart.
+        resumeGoals: true
         # Cold boot: cut mains power through a Wi-Fi smart plug, then let the
         # machine start from a true cold state. The machine cannot power itself
         # back on, so a restore path is required before anything is switched.

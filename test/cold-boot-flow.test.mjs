@@ -84,7 +84,7 @@ function startFakePlug({ token, power = 'on' }) {
  * Build the fake Cordis context the plugin understands.
  * @returns Context handle exposing registered tools and created tasks.
  */
-function createContext({ agents = [], activity = {}, withWaterfall = true } = {}) {
+function createContext({ agents = [], activity = {}, goals = {}, withWaterfall = true } = {}) {
   const tools = new Map();
   const sections = new Map();
   const tasks = [];
@@ -136,7 +136,18 @@ function createContext({ agents = [], activity = {}, withWaterfall = true } = {}
         return { request: async () => 'allowed-once' };
       }
       if (name === 'agents') {
-        return { list: () => agents };
+        return {
+          list: () => agents,
+          get: (id) => agents.find((candidate) => candidate.id === id),
+        };
+      }
+      if (name === 'goals') {
+        return {
+          get: (subject) => {
+            const view = goals[subject?.session?.id ?? subject?.id];
+            return view === undefined ? undefined : { ...view };
+          },
+        };
       }
       return undefined;
     },
@@ -420,6 +431,115 @@ test('a failed cold boot rolls back the other chats as well', async () => {
   }, {
     agents: [fakeAgent({ id: 'me' }), fakeAgent({ id: 'other' })],
     activity: { other: [{ kind: 'turn' }] },
+  });
+});
+
+/** Active goal view used by the goal tests. */
+const ACTIVE_GOAL = {
+  id: 'goal-1',
+  revision: 4,
+  objective: '把 A100 的 FP64 模式验证完',
+  phase: 'active',
+  roundsStarted: 2,
+  maxGoalRounds: 256,
+  activation: 'disarmed',
+};
+
+test('an active goal is carried into the caller continuation and the record', async () => {
+  await withRig(async ({ pendingDir, context, tasks }) => {
+    loadPlugin({
+      context,
+      pendingDir,
+      reboot: true,
+      coldBoot: { enabled: false },
+      extra: { resumeGoals: true },
+    });
+    const tool = context.tools.get('system_reboot');
+    const result = await tool.execute({ reason: '切模式验证' }, { agent: { session: { id: 'me' } } });
+
+    assert.equal(result.ok, true);
+    assert.equal(result.goal.id, 'goal-1');
+    assert.equal(result.goal.revision, 4);
+    const main = tasks.find((task) => task.target.sessionId === 'me');
+    assert.match(main.prompt, /Goal continuation:/);
+    assert.match(main.prompt, /把 A100 的 FP64 模式验证完/);
+    assert.match(main.prompt, /action: "resume"/);
+
+    const record = JSON.parse(await fs.readFile(path.join(pendingDir, 'pending.json'), 'utf8'));
+    assert.equal(record.goal.id, 'goal-1');
+    assert.equal(record.goal.revision, 4);
+  }, {
+    agents: [fakeAgent({ id: 'me' }), fakeAgent({ id: 'other' })],
+    activity: { other: [{ kind: 'turn' }] },
+    goals: { me: ACTIVE_GOAL },
+  });
+});
+
+test('a paused goal is not resumed', async () => {
+  await withRig(async ({ pendingDir, context, tasks }) => {
+    loadPlugin({ context, pendingDir, reboot: true, coldBoot: { enabled: false } });
+    const tool = context.tools.get('system_reboot');
+    const result = await tool.execute({ reason: '切模式验证' }, { agent: { session: { id: 'me' } } });
+
+    assert.equal(result.goal, null);
+    const main = tasks.find((task) => task.target.sessionId === 'me');
+    assert.ok(!main.prompt.includes('Goal continuation:'));
+  }, {
+    agents: [fakeAgent({ id: 'me' })],
+    goals: { me: { ...ACTIVE_GOAL, phase: 'paused' } },
+  });
+});
+
+test('resumeGoals: false leaves goals disarmed', async () => {
+  await withRig(async ({ pendingDir, context, tasks }) => {
+    loadPlugin({
+      context,
+      pendingDir,
+      reboot: true,
+      coldBoot: { enabled: false },
+      extra: { resumeGoals: false },
+    });
+    const tool = context.tools.get('system_reboot');
+    const result = await tool.execute({ reason: '切模式验证' }, { agent: { session: { id: 'me' } } });
+
+    assert.equal(result.goal, null);
+    const main = tasks.find((task) => task.target.sessionId === 'me');
+    assert.ok(!main.prompt.includes('Goal continuation:'));
+  }, {
+    agents: [fakeAgent({ id: 'me' })],
+    goals: { me: ACTIVE_GOAL },
+  });
+});
+
+test("a sibling's active goal is carried into its own prompt", async () => {
+  await withRig(async ({ pendingDir, context, tasks }) => {
+    loadPlugin({
+      context,
+      pendingDir,
+      coldBoot: {
+        enabled: true,
+        haltCommand: ['/bin/true'],
+        restore: { mode: 'command', command: ['/bin/true'] },
+        outageSeconds: 20,
+      },
+      extra: { resumeOtherSessions: true },
+    });
+    const tool = context.tools.get('system_cold_boot');
+    const result = await tool.execute({ reason: 'PCIe 重新枚举' }, { agent: { session: { id: 'me' } } });
+
+    assert.equal(result.ok, true);
+    const other = tasks.find((task) => task.target.sessionId === 'other');
+    assert.match(other.prompt, /Goal continuation:/);
+    assert.match(other.prompt, /another chat restarted the machine/);
+    assert.match(other.prompt, /goal id goal-1, revision 4/);
+    assert.equal(result.otherSessions.length, 1);
+
+    const record = JSON.parse(await fs.readFile(path.join(pendingDir, 'pending.json'), 'utf8'));
+    assert.equal(record.siblings[0].goal.id, 'goal-1');
+  }, {
+    agents: [fakeAgent({ id: 'me' }), fakeAgent({ id: 'other' })],
+    activity: { other: [{ kind: 'turn' }] },
+    goals: { other: { ...ACTIVE_GOAL, objective: '跑完 nvdriver 的迁移' } },
   });
 });
 

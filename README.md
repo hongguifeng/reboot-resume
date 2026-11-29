@@ -340,6 +340,41 @@ ssh -i ~/.ssh/dsh_jump -o BatchMode=yes admin@192.168.8.2 \
 - BIOS 需要设置「断电恢复后自动开机 / Restore AC Power Loss = Power On」，否则上电后不会自动启动。
 - `dsh-web.service` 已 enabled，DSH 会随登录自动起来；启动钩子负责立刻续跑。
 
+## 重启后的目标（goal）续跑
+
+DSH 的 goal 有两层状态，重启时命运不同：
+
+| 层 | 是否持久 | 重启后 |
+| --- | --- | --- |
+| 目标本身（objective、phase、revision、已用轮次） | 存在会话日志里 | **还在** |
+| 自动续跑授权（`armed` / `disarmed`） | 进程本地，不入日志 | **一律 disarm** |
+
+也就是说：重启后目标不会自己接着跑，必须显式 `update_goal action: "resume"`。
+如果不管它，一次重启就会让一个正在跑的长目标停在半路。
+
+插件在**重启前**读出被恢复会话的活跃目标，把它写进续跑提示：
+
+```text
+Goal continuation:
+This chat had an active goal when the reboot interrupted it (2/256 rounds used):
+  goal id goal-1, revision 4: 把 A100 的 FP64 模式验证完
+A restart disarms goal continuation even though the goal itself is still durable. After confirming the
+reboot, call `get_goal` and then `update_goal` with `action: "resume"` and the `goal_id` and `revision` it
+reports, so the goal keeps running. Then continue the goal from where it stopped.
+If the reported phase is no longer `active`, or the round budget is exhausted, do not resume it; report
+the state instead and wait for the user.
+```
+
+要点：
+
+- 只对 `phase: active` 的目标这么做；`paused` / `blocked` / `complete` 本来就是你主动停的，不会被重新拉起。
+- 用 `get_goal` 重新读 `goal_id` / `revision` 再 resume，避免用过期 revision 覆盖新状态。
+- 主续跑和其他会话的续跑都带这段；`target_session` 指向别的会话时，读的是那个会话的目标。
+- 目标身份也写进 `pending.json`（`goal` 字段）和工具的返回值，便于事后核对。
+- 配置 `resumeGoals: false` 可以关掉，让目标在重启后保持 disarm、等你手动恢复。
+
+> 插件只把身份和目标写进提示词，不代替模型恢复：resume 是显式的授权动作，应由被恢复的那一轮自己决定。
+
 ## polkit 权限（重启 / 关机被挡时看这里）
 
 `system_reboot` / `system_cold_boot` 执行前都会用 `busctl ... CanReboot` / `CanPowerOff` 预检。
@@ -461,6 +496,7 @@ node tools/probe.mjs status --host 192.168.8.x --token <32位token>
 - `lib/plug.js`：插座解析（配置 → 缓存 → 云端）、状态与开关。
 - `lib/cold-boot.js`：冷启动前置检查、恢复策略、恢复命令执行。
 - `lib/other-sessions.js`：发现被重启打断的其他会话，生成通用续跑提示词。
+- `lib/goals.js`：重启前记录活跃 goal，让续跑那一轮重新 rearm。
 - `tools/probe.mjs`：不进 DSH 也能用的探针（session/login/list/status/on/off）。
 - `test/`：假插座 + 假 Cordis 上下文的协议与流程测试（`node --test test/`）。
 - `cordis.patch.yml`：bundle 的 Loader patch。

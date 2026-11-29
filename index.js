@@ -28,6 +28,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { effectiveTimings, normalizeColdBoot, planColdBoot, runRestoreCommand } from './lib/cold-boot.js';
+import { buildGoalPrompt, publicGoal, readActiveGoal } from './lib/goals.js';
 import { buildOtherSessionPrompt, collectOtherBusySessions } from './lib/other-sessions.js';
 import { armJumpRestore, buildPowerRequest, preflightJump } from './lib/jump-host.js';
 import { plugStatus, readCache, resolvePlug } from './lib/plug.js';
@@ -329,6 +330,7 @@ async function ensurePresetToolRow(ctx, config, log) {
       resumeOtherSessions: config.resumeOtherSessions,
       maxOtherSessions: config.maxOtherSessions,
       otherSessionPrompt: config.otherSessionPrompt,
+      resumeGoals: config.resumeGoals,
       // The preset instance executes the tools, so it needs the cold-boot
       // settings too. The account password is deliberately not copied: the
       // host instance signs in and caches the plug token, and the preset
@@ -632,6 +634,7 @@ async function runTool(ctx, rawArgs, exec, deps) {
   if (exec.signal?.aborted) return fail('cancelled', '重启请求在安排前被取消，未重启。');
 
   const continuationId = randomUUID();
+  const goal = config.resumeGoals ? resolveGoalFor(ctx, agent, targetSessionId) : null;
   let entry;
   try {
     entry = await deps.schedule.create(
@@ -641,6 +644,7 @@ async function runTool(ctx, rawArgs, exec, deps) {
           continuationId,
           reason: parsed.reason,
           custom: parsed.resumePrompt,
+          goalLines: buildGoalPrompt(goal, { tool: TOOL_NAME }),
         }),
         timing: {
           kind: 'after',
@@ -686,6 +690,7 @@ async function runTool(ctx, rawArgs, exec, deps) {
     bootId,
     createdAt: new Date().toISOString(),
     reason: truncate(parsed.reason, MAX_REASON),
+    goal: publicGoal(goal),
     siblings: others.armed,
   };
   try {
@@ -743,6 +748,7 @@ async function runTool(ctx, rawArgs, exec, deps) {
     sessionId: callerSessionId,
     targetSessionId,
     otherSessions: others.armed.map(({ sessionId, title, scheduleId }) => ({ sessionId, title, scheduleId })),
+    goal: publicGoal(goal),
     rebootInSeconds: config.rebootDelaySeconds,
     fallbackInSeconds: config.rebootDelaySeconds + config.fallbackDelaySeconds,
     bootIdAvailable: bootId !== null,
@@ -774,6 +780,29 @@ async function resolveAccount(ctx, coldBoot) {
     // A credential store that cannot answer simply leaves the values empty.
   }
   return { username, password };
+}
+
+/**
+ * Read the active goal of the session that will be resumed.
+ *
+ * The continuation usually targets the calling session, but `target_session`
+ * can point at another chat, whose agent may also be live.
+ *
+ * @param ctx - Plugin scope that can resolve the agent registry.
+ * @param callerAgent - Agent that invoked the tool.
+ * @param sessionId - Session the continuation will resume.
+ * @returns Goal summary, or null.
+ */
+function resolveGoalFor(ctx, callerAgent, sessionId) {
+  const own = callerAgent?.session?.id;
+  if (own === sessionId) return readActiveGoal(ctx, callerAgent);
+  try {
+    const registry = typeof ctx?.get === 'function' ? ctx.get('agents') : undefined;
+    const target = typeof registry?.get === 'function' ? registry.get(sessionId) : undefined;
+    return readActiveGoal(ctx, target);
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -825,6 +854,7 @@ async function armOtherSessions(ctx, deps, { continuationId, reason, tool, exclu
 
   const armed = [];
   for (const candidate of candidates) {
+    const goal = config.resumeGoals ? readActiveGoal(ctx, candidate.agent) : null;
     try {
       const entry = await deps.schedule.create(
         {
@@ -834,6 +864,7 @@ async function armOtherSessions(ctx, deps, { continuationId, reason, tool, exclu
             reason: truncate(reason, MAX_REASON),
             tool,
             custom: config.otherSessionPrompt,
+            goalLines: buildGoalPrompt(goal, { tool, ownChat: false }),
           }),
           timing: { kind: 'after', after_seconds: afterSeconds },
           target: { kind: 'session', sessionId: candidate.sessionId },
@@ -846,12 +877,14 @@ async function armOtherSessions(ctx, deps, { continuationId, reason, tool, exclu
         sessionId: candidate.sessionId,
         title: candidate.title,
         activity: candidate.activity,
+        goal: publicGoal(goal),
       });
       await recordEvent(config, {
         event: 'other-session-armed',
         scheduleId: String(entry.id),
         sessionId: candidate.sessionId,
         activity: candidate.activity,
+        goalId: goal?.id ?? null,
       });
     } catch (error) {
       log.warn(`could not arm a continuation for ${candidate.sessionId}: ${safeErrorMessage(error)}`);
@@ -1104,6 +1137,7 @@ async function runColdBoot(ctx, rawArgs, exec, deps) {
   }
 
   const continuationId = randomUUID();
+  const goal = config.resumeGoals ? resolveGoalFor(ctx, agent, targetSessionId) : null;
   const fallbackSeconds = coldBoot.shutdownGraceSeconds
     + coldBoot.powerCutDelaySeconds
     + coldBoot.outageSeconds
@@ -1118,6 +1152,7 @@ async function runColdBoot(ctx, rawArgs, exec, deps) {
           reason: parsed.reason,
           custom: parsed.resumePrompt,
           tool: COLD_BOOT_TOOL_NAME,
+          goalLines: buildGoalPrompt(goal, { tool: COLD_BOOT_TOOL_NAME }),
         }),
         timing: { kind: 'after', after_seconds: fallbackSeconds },
         target: { kind: 'session', sessionId: targetSessionId },
@@ -1154,6 +1189,7 @@ async function runColdBoot(ctx, rawArgs, exec, deps) {
     restoreMode: coldBoot.restore.mode,
     powerCutDelaySeconds: coldBoot.powerCutDelaySeconds,
     outageSeconds: coldBoot.outageSeconds,
+    goal: publicGoal(goal),
     siblings: others.armed,
   };
   try {
@@ -1293,6 +1329,7 @@ async function runColdBoot(ctx, rawArgs, exec, deps) {
     sessionId: callerSessionId,
     targetSessionId,
     otherSessions: others.armed.map(({ sessionId, title, scheduleId }) => ({ sessionId, title, scheduleId })),
+    goal: publicGoal(goal),
     timings: {
       shutdownGraceSeconds: coldBoot.shutdownGraceSeconds,
       powerCutDelaySeconds: coldBoot.powerCutDelaySeconds,
@@ -1880,7 +1917,7 @@ function spawnHalt(coldBoot, log) {
  * @param input - Continuation identity, reason, and optional custom prompt.
  * @returns The prompt delivered after the reboot.
  */
-function buildResumePrompt({ continuationId, reason, custom, tool = TOOL_NAME }) {
+function buildResumePrompt({ continuationId, reason, custom, tool = TOOL_NAME, goalLines = [] }) {
   const cold = tool === COLD_BOOT_TOOL_NAME;
   const lines = [
     cold
@@ -1896,6 +1933,7 @@ function buildResumePrompt({ continuationId, reason, custom, tool = TOOL_NAME })
     `If this continuation was already handled, confirm briefly and stop. Do not call ${tool} again unless `
       + 'the user explicitly asks.',
   ];
+  if (goalLines.length > 0) lines.push(...goalLines);
   if (custom !== '') {
     lines.push('', 'Continuation instructions:', custom);
   }
@@ -2066,6 +2104,9 @@ function resolveConfig(rawConfig) {
     otherSessionPrompt: typeof source.otherSessionPrompt === 'string'
       ? source.otherSessionPrompt.trim()
       : '',
+    // A goal's durable state survives a restart but its automatic continuation
+    // does not, so tell the resumed model to rearm an active goal.
+    resumeGoals: source.resumeGoals !== false,
     coldBoot: normalizeColdBoot(source.coldBoot, { pendingDir }),
   };
 }
