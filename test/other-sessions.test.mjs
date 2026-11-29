@@ -64,16 +64,40 @@ test('a running turn is discovered, an idle session is not', async () => {
 
 test('background jobs and subagents count as running work', async () => {
   const ctx = scope({
-    agents: [agent({ id: 'a' }), agent({ id: 'b' }), agent({ id: 'c' })],
+    agents: [agent({ id: 'a' }), agent({ id: 'b' })],
     activity: {
       a: [{ kind: 'job', items: [{ id: 'job-1' }] }],
       b: [{ kind: 'subagent', items: [{ id: 's-1' }] }, { kind: 'turn' }],
-      c: [{ kind: 'schedule', items: [{ id: 'schedule-1' }] }],
     },
   });
   const found = await collectOtherBusySessions({ ctx });
-  assert.deepEqual(found.map((entry) => entry.sessionId), ['a', 'b', 'c']);
+  assert.deepEqual(found.map((entry) => entry.sessionId), ['a', 'b']);
   assert.deepEqual(found[1].activity, ['subagent', 'turn']);
+});
+
+test('an active reminder alone is not interrupted work', async () => {
+  // The Schedule provider reports `schedule` for every session that owns an
+  // active reminder, at all times. Such a session continues on its own
+  // schedule, so a reboot must not hand it a generic continuation.
+  const ctx = scope({
+    agents: [agent({ id: 'cron', status: 'idle' })],
+    activity: { cron: [{ kind: 'schedule', items: [{ id: 'schedule-1' }] }] },
+  });
+  const found = await collectOtherBusySessions({ ctx });
+  assert.deepEqual(found, []);
+});
+
+test('a reminder-driven session with a running turn is skipped by default', async () => {
+  const ctx = scope({
+    agents: [agent({ id: 'cron' })],
+    activity: { cron: [{ kind: 'schedule', items: [{ id: 's-1' }] }, { kind: 'turn' }] },
+  });
+  assert.deepEqual(await collectOtherBusySessions({ ctx }), []);
+
+  const opted = await collectOtherBusySessions({ ctx, resumeScheduledSessions: true });
+  assert.deepEqual(opted.map((entry) => entry.sessionId), ['cron']);
+  assert.deepEqual(opted[0].activity, ['turn']);
+  assert.equal(opted[0].scheduled, true);
 });
 
 test('the caller, its target, and delegated children are excluded', async () => {

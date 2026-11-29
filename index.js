@@ -331,6 +331,7 @@ async function ensurePresetToolRow(ctx, config, log) {
       maxOtherSessions: config.maxOtherSessions,
       otherSessionPrompt: config.otherSessionPrompt,
       resumeGoals: config.resumeGoals,
+      resumeScheduledSessions: config.resumeScheduledSessions,
       // The preset instance executes the tools, so it needs the cold-boot
       // settings too. The account password is deliberately not copied: the
       // host instance signs in and caches the plug token, and the preset
@@ -534,6 +535,7 @@ async function runTool(ctx, rawArgs, exec, deps) {
         ctx,
         excludeSessionIds: [callerSessionId, targetSessionId],
         limit: config.maxOtherSessions,
+        resumeScheduledSessions: config.resumeScheduledSessions,
         log,
       }).catch(() => [])
       : [];
@@ -844,6 +846,7 @@ async function armOtherSessions(ctx, deps, { continuationId, reason, tool, exclu
       ctx,
       excludeSessionIds,
       limit: config.maxOtherSessions,
+      resumeScheduledSessions: config.resumeScheduledSessions,
       log,
     });
   } catch (error) {
@@ -1063,6 +1066,7 @@ async function runColdBoot(ctx, rawArgs, exec, deps) {
         ctx,
         excludeSessionIds: [callerSessionId, targetSessionId],
         limit: config.maxOtherSessions,
+        resumeScheduledSessions: config.resumeScheduledSessions,
         log,
       }).catch(() => [])
       : [];
@@ -2107,6 +2111,10 @@ function resolveConfig(rawConfig) {
     // A goal's durable state survives a restart but its automatic continuation
     // does not, so tell the resumed model to rearm an active goal.
     resumeGoals: source.resumeGoals !== false,
+    // A session that owns an active reminder reports the `schedule` activity at
+    // all times, so it is not evidence of interrupted work; those sessions
+    // continue on their own schedule.
+    resumeScheduledSessions: source.resumeScheduledSessions === true,
     coldBoot: normalizeColdBoot(source.coldBoot, { pendingDir }),
   };
 }

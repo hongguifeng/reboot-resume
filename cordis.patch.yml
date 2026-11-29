@@ -39,6 +39,11 @@
         # rearm an active goal through `update_goal`. `false` leaves goals
         # disarmed after a restart.
         resumeGoals: true
+        # A session that owns an active reminder always reports the `schedule`
+        # activity, which says nothing about work in progress. Such sessions
+        # continue on their own schedule, so they get no generic continuation
+        # unless this is true (and then only when they also show real work).
+        resumeScheduledSessions: false
         # Cold boot: cut mains power through a Wi-Fi smart plug, then let the
         # machine start from a true cold state. The machine cannot power itself
         # back on, so a restore path is required before anything is switched.

@@ -421,8 +421,11 @@ pkcheck --action-id org.freedesktop.login1.power-off --process "$DSH_PID"; echo 
 
 - 会话自己在一个 turn 里（包括正在等审批/等回答）；
 - 会话名下有正在跑的后台任务；
-- 有正在跑的子代理；
-- 正在投递的提醒。
+- 有正在跑的子代理。
+
+**定时任务会话不算**。Schedule 提供方对"名下存在活跃提醒"的会话**始终**返回 `schedule`，
+那是常驻属性而不是正在干活；这类会话本来就会按自己的计划再次触发，再给它一条通用续跑只会重复执行。
+默认跳过这类会话；`resumeScheduledSessions: true` 才会把它们纳入（且仍需有真实工作证据）。
 
 排除项：发起请求的会话（它有自己的续跑）、`target_session` 指定的会话、以及委托出来的子会话
 （子会话属于父 turn，不能独立恢复）。
@@ -450,6 +453,7 @@ Do not call system_reboot again because of this message.
 | `resumeOtherSessions` | `true` | 总开关。`false` 时只恢复发起请求的会话。 |
 | `maxOtherSessions` | `5` | 最多恢复几个会话，范围 0–20；`0` 等同于关闭。 |
 | `otherSessionPrompt` | `''` | 追加到每条通用提示词末尾的额外指令。 |
+| `resumeScheduledSessions` | `false` | 是否把"挂着定时任务"的会话也纳入恢复；默认跳过，避免定时任务被重复触发。 |
 
 `system_reboot` / `system_cold_boot` 的 `dry_run` 会返回 `otherSessions`（会恢复哪些会话、各自因为什么在忙），
 正式结果里则返回 `otherSessions` 的实际任务 id。给其中一个会话排任务失败不会中止重启，只记日志并跳过。
