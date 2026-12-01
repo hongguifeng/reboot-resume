@@ -247,6 +247,17 @@ export function apply(ctx, rawConfig = {}) {
     if (config.toolOnly) {
       registerTool(scoped, deps);
       registerPromptSection(scoped, deps);
+      // The tools run in this scope, so record what it can actually reach: the
+      // goal capture depends on it and a missing service fails silently.
+      const probe = {};
+      for (const name of ['agents', 'goals', 'sessionProjections', 'sessionPersistence', 'schedule']) {
+        try {
+          probe[name] = typeof scoped.get === 'function' ? scoped.get(name) !== undefined : 'no-get';
+        } catch (error) {
+          probe[name] = `threw:${safeErrorMessage(error)}`;
+        }
+      }
+      void recordEvent(config, { event: 'tool-scope-probe', services: probe });
       return;
     }
 
