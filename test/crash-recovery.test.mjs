@@ -149,9 +149,26 @@ async function waitFor(predicate, timeoutMs = 4000) {
 }
 
 /** An open-turn log. */
-const OPEN_LOG = [{ type: 'turn/start' }, { type: 'step/start' }, { type: 'tool/call' }];
+const OPEN_LOG = [
+  { type: 'turn/start', seq: 5 },
+  { type: 'step/start', seq: 6 },
+  { type: 'tool/call', seq: 7 },
+];
 /** A log whose turn closed normally. */
-const CLOSED_LOG = [{ type: 'turn/start' }, { type: 'step/start' }, { type: 'step/end' }, { type: 'turn/end' }];
+const CLOSED_LOG = [
+  { type: 'turn/start', seq: 5 },
+  { type: 'step/start', seq: 6 },
+  { type: 'step/end', seq: 7 },
+  { type: 'turn/end', seq: 8, data: { reason: { kind: 'completed' } } },
+];
+/** A log the Harness already repaired after the crash. */
+const REPAIRED_LOG = [
+  { type: 'turn/start', seq: 5 },
+  { type: 'step/start', seq: 6 },
+  { type: 'tool/call', seq: 7 },
+  { type: 'turn/end', seq: 8, data: { reason: { kind: 'interrupted' } } },
+  { type: 'session/end-seed', seq: 9 },
+];
 
 test('a log left open by the previous process is resumed', async () => {
   const directory = await makeDirectory();
@@ -234,6 +251,50 @@ test('the same interrupted tail is not resumed twice', async () => {
     await waitFor(() => tasks.length === 1);
     for (const dispose of disposers) dispose();
     // No new events: the log still shows the tail we already armed.
+    disposers = await boot();
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    assert.equal(tasks.length, 1);
+  } finally {
+    for (const dispose of disposers) dispose();
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('an already-repaired interruption is still resumed', async () => {
+  const directory = await makeDirectory();
+  const tasks = [];
+  const persistence = await fakePersistence({ repaired: REPAIRED_LOG }, directory);
+  const { context } = fakeScope({ schedule: fakeSchedule(tasks), persistence });
+
+  try {
+    apply(context, { pendingDir: directory, coldBoot: { enabled: false }, resumeInterruptedTurns: true });
+    await waitFor(() => tasks.length === 1);
+    assert.equal(tasks[0].target.sessionId, 'repaired');
+  } finally {
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('a delivered continuation does not re-arm the repaired tail', async () => {
+  const directory = await makeDirectory();
+  const tasks = [];
+  // Delivering a continuation appends messages but no new turn boundary.
+  const logs = { repaired: [...REPAIRED_LOG, { type: 'user/message', seq: 10 }] };
+  const boot = async () => {
+    await fs.writeFile(
+      path.join(directory, 'crash-watch.json'),
+      `${JSON.stringify({ version: 1, pid: DEAD_PID, bootId: 'b', at: new Date().toISOString() })}\n`,
+    );
+    const persistence = await fakePersistence(logs, directory);
+    const scope = fakeScope({ schedule: fakeSchedule(tasks), persistence });
+    apply(scope.context, { pendingDir: directory, coldBoot: { enabled: false }, resumeInterruptedTurns: true });
+    return scope.disposers;
+  };
+
+  let disposers = await boot();
+  try {
+    await waitFor(() => tasks.length === 1);
+    for (const dispose of disposers) dispose();
     disposers = await boot();
     await new Promise((resolve) => setTimeout(resolve, 400));
     assert.equal(tasks.length, 1);
@@ -334,7 +395,7 @@ test('the switch disables the scan', async () => {
   }
 });
 
-test('a clean stop removes the marker', async () => {
+test('a dispose keeps the marker so a shutdown is still checked', async () => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'reboot-resume-interrupted-'));
   const tasks = [];
   const persistence = await fakePersistence({}, directory);
@@ -345,7 +406,30 @@ test('a clean stop removes the marker', async () => {
     await waitFor(async () => (await fs.readFile(path.join(directory, 'crash-watch.json'), 'utf8').catch(() => ''))
       .includes(String(process.pid)));
     for (const dispose of disposers) dispose();
-    await waitFor(async () => (await fs.readFile(path.join(directory, 'crash-watch.json'), 'utf8').catch(() => '')) === '');
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const marker = JSON.parse(await fs.readFile(path.join(directory, 'crash-watch.json'), 'utf8'));
+    assert.equal(marker.pid, process.pid);
+  } finally {
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('a beat preserves an armed expected exit', async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'reboot-resume-interrupted-'));
+  const tasks = [];
+  const persistence = await fakePersistence({}, directory);
+  const { context, disposers } = fakeScope({ schedule: fakeSchedule(tasks), persistence });
+
+  try {
+    apply(context, { pendingDir: directory, coldBoot: { enabled: false }, resumeInterruptedTurns: true });
+    const file = path.join(directory, 'crash-watch.json');
+    await waitFor(async () => (await fs.readFile(file, 'utf8').catch(() => '')).includes(String(process.pid)));
+    const marker = JSON.parse(await fs.readFile(file, 'utf8'));
+    await fs.writeFile(file, JSON.stringify({ ...marker, expectedExitAt: new Date().toISOString() }));
+    for (const dispose of disposers) dispose();
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    const after = JSON.parse(await fs.readFile(file, 'utf8'));
+    assert.ok(typeof after.expectedExitAt === 'string');
   } finally {
     await fs.rm(directory, { recursive: true, force: true });
   }

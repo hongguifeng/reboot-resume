@@ -33,8 +33,7 @@ import {
   buildInterruptedTitle,
   alreadyHandled,
   candidatesInWindow,
-  clearMarker,
-  hasOpenTurn,
+  lastTurnBoundary,
   planScan,
   readHandled,
   readMarker,
@@ -315,11 +314,16 @@ function startCrashWatch(ctx, deps) {
 
   /** Write one liveness beat for this process. */
   const beat = async () => {
-    if (stopped) return;
+    // Preserve an armed expected exit: a beat that follows
+    // `markExpectedExit` must not make the coming reboot look like a crash.
+    const previous = await readMarker(markerFile).catch(() => null);
     await writeMarker(markerFile, {
       pid: process.pid,
       bootId,
       at: new Date().toISOString(),
+      ...(typeof previous?.expectedExitAt === 'string'
+        ? { expectedExitAt: previous.expectedExitAt }
+        : {}),
     }).catch((error) => log.warn(`could not write the liveness marker: ${safeErrorMessage(error)}`));
   };
 
@@ -396,11 +400,13 @@ function startCrashWatch(ctx, deps) {
       // A session that is already live here is not a leftover from a crash.
       if (typeof registry?.get === 'function' && registry.get(sessionId) !== undefined) continue;
       const events = await readStoredEvents({ persistence, sessionId, log });
-      if (events === null || !hasOpenTurn(events)) continue;
-      const lastSeq = Number.isSafeInteger(events.at(-1)?.seq) ? events.at(-1).seq : -1;
-      // Skip only the exact tail already armed; a longer log is a new crash.
-      if (alreadyHandled({ handled, sessionId, lastSeq })) continue;
-      targets.push({ sessionId, lastSeq });
+      if (events === null) continue;
+      const boundary = lastTurnBoundary(events);
+      // `open` was never repaired; `interrupted` was repaired when the session
+      // was opened. Both mean the process died inside that turn.
+      if (boundary.state === 'closed') continue;
+      if (alreadyHandled({ handled, sessionId, lastSeq: boundary.seq })) continue;
+      targets.push({ sessionId, lastSeq: boundary.seq });
       if (targets.length >= config.maxInterruptedSessions) break;
     }
 
@@ -436,8 +442,10 @@ function startCrashWatch(ctx, deps) {
     stop() {
       stopped = true;
       if (beatTimer !== null) clearInterval(beatTimer);
-      // A clean exit removes the marker, so the next start sees no crash.
-      void clearMarker(markerFile).catch(() => {});
+      // Keep the marker, and do not rewrite it here: a dispose is not proof
+      // that nothing was interrupted (`systemctl reboot` disposes every plugin
+      // and leaves the running turn open). The last beat is at most one
+      // interval old, which is well inside the scan window.
     },
   };
 }

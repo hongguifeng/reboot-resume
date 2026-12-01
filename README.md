@@ -391,7 +391,10 @@ DSH 自己就有这个判据：恢复会话时调用 `interruptedTurnClosers`（
 | 问题 | 处理 |
 | --- | --- |
 | 该读哪些会话的日志？ | 全量读不可行（本机 111 个会话，单个最大 9 MB 压缩）。标记文件每 30 秒写一次"我还活着"的时间戳，只扫描该时间点前后 10 分钟内改动过的日志文件 |
-| 退出是有意的吗？ | 正常退出时插件的 dispose 删除标记；插件自己安排的重启/冷启动会先写 `expectedExitAt`，15 分钟内不触发扫描 |
+| 退出是有意的吗？ | 只有插件自己安排的重启/冷启动算"有意"：它们先写 `expectedExitAt`，15 分钟内不触发扫描。**dispose 不再删除标记**——`systemctl reboot` 会正常 dispose 掉所有插件，但正在跑的 turn 并没有被收尾 |
+
+> 曾经踩过的坑：早期版本在 dispose 时删除标记，于是"重启打断了一个 turn"被当成干净退出，永远不恢复。
+> 现在标记只表示"上一个进程最后活着的时刻"，是否恢复完全由日志的 turn 边界决定。
 
 判定表：
 
@@ -413,8 +416,13 @@ Unfinished tool calls have unknown results. Before retrying anything that may ha
 (file writes, git push, system changes, deployments), verify the current external state first ...
 ```
 
+**两种中断都会恢复**：日志尾部 `turn/start` 未闭合（还没被打开过），或者尾部是
+`turn/end(reason: interrupted)`（打开会话时 DSH 已经补过修复）。后一种意味着"崩溃后被打开看过但没人继续"，
+同样应该恢复。
+
 去重按**中断点**判断，不是按会话或时间：`crash-watch-handled.json` 记录"为哪次中断排过续跑"，
-即当时日志的最后一个 `seq`。后续扫描时：
+即该 turn 边界事件的 `seq`（不是日志尾部 `seq`——投递续跑会在尾部追加消息，但不会新增 turn 边界）。
+后续扫描时：
 
 - 日志 `seq` 没变 → 同一次中断，跳过（避免两次快速重启重复投递）；
 - 日志 `seq` 变大 → 会话又跑过并被再次中断 → **重新恢复**；

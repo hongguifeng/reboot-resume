@@ -17,6 +17,7 @@ import {
   buildInterruptedTitle,
   candidatesInWindow,
   hasOpenTurn,
+  lastTurnBoundary,
   isProcessAlive,
   planScan,
   readHandled,
@@ -94,6 +95,37 @@ test('the open-turn rule matches turn/start without turn/end', () => {
     hasOpenTurn([{ type: 'turn/start' }, { type: 'step/start' }, { type: 'step/end' }, { type: 'turn/end' }]),
     false,
   );
+});
+
+test('a repaired interruption still counts, a normal end does not', () => {
+  const open = lastTurnBoundary([{ type: 'turn/start', seq: 5 }, { type: 'step/start', seq: 6 }]);
+  assert.equal(open.state, 'open');
+  assert.equal(open.seq, 5);
+
+  const repaired = lastTurnBoundary([
+    { type: 'turn/start', seq: 5 },
+    { type: 'turn/end', seq: 9, data: { reason: { kind: 'interrupted' } } },
+    { type: 'session/end-seed', seq: 10 },
+  ]);
+  assert.equal(repaired.state, 'interrupted');
+  assert.equal(repaired.seq, 9);
+
+  const closed = lastTurnBoundary([
+    { type: 'turn/start', seq: 5 },
+    { type: 'turn/end', seq: 9, data: { reason: { kind: 'completed' } } },
+  ]);
+  assert.equal(closed.state, 'closed');
+
+  // Only the last boundary matters: an older interrupted turn that was
+  // followed by a normal one is history, not a pending crash.
+  const followed = lastTurnBoundary([
+    { type: 'turn/end', seq: 9, data: { reason: { kind: 'interrupted' } } },
+    { type: 'turn/start', seq: 20 },
+    { type: 'turn/end', seq: 30, data: { reason: { kind: 'completed' } } },
+  ]);
+  assert.equal(followed.state, 'closed');
+  assert.equal(followed.seq, 30);
+  assert.equal(lastTurnBoundary([]).state, 'closed');
 });
 
 test('candidates are filtered by artifact time and delegation', async () => {
