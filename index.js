@@ -43,7 +43,7 @@ import {
   writeMarker,
   writeScanState,
 } from './lib/crash-watch.js';
-import { buildGoalPrompt, publicGoal, readActiveGoal } from './lib/goals.js';
+import { buildGoalPrompt, publicGoal, readActiveGoal, readGoalFromEvents } from './lib/goals.js';
 import { buildOtherSessionPrompt, collectOtherBusySessions } from './lib/other-sessions.js';
 import { armJumpRestore, buildPowerRequest, preflightJump } from './lib/jump-host.js';
 import { plugStatus, readCache, resolvePlug } from './lib/plug.js';
@@ -331,14 +331,16 @@ function startCrashWatch(ctx, deps) {
    * Arm the continuation for one interrupted session.
    * @param sessionId - Session whose stored log ends inside a turn.
    * @param index - Position, used to stagger the deliveries.
+   * @param goal - Active goal read from that session's log, if any.
    */
-  const resumeOne = (sessionId, index) => schedule.create(
+  const resumeOne = (sessionId, index, goal = null) => schedule.create(
     {
       title: buildInterruptedTitle(sessionId),
       prompt: buildInterruptedPrompt({
         continuationId: randomUUID(),
         sessionId,
         custom: config.interruptedSessionPrompt,
+        goalLines: buildGoalPrompt(goal),
       }),
       timing: { kind: 'after', after_seconds: 15 + index * 5 },
       target: { kind: 'session', sessionId },
@@ -421,7 +423,10 @@ function startCrashWatch(ctx, deps) {
       // was opened. Both mean the process died inside that turn.
       if (boundary.state === 'closed') continue;
       if (alreadyHandled({ handled, sessionId, lastSeq: boundary.seq })) continue;
-      targets.push({ sessionId, lastSeq: boundary.seq });
+      // A crash disarms goal continuation too, and the log is where the durable
+      // goal lives, so carry it into the continuation prompt.
+      const goal = config.resumeGoals ? readGoalFromEvents(events) : null;
+      targets.push({ sessionId, lastSeq: boundary.seq, goal });
       if (targets.length >= config.maxInterruptedSessions) break;
     }
 
@@ -439,9 +444,13 @@ function startCrashWatch(ctx, deps) {
     const resumed = [];
     for (const [index, target] of targets.entries()) {
       try {
-        await resumeOne(target.sessionId, index);
+        await resumeOne(target.sessionId, index, target.goal);
         resumed.push(target);
-        await recordEvent(config, { event: 'interrupted-resume-armed', sessionId: target.sessionId });
+        await recordEvent(config, {
+          event: 'interrupted-resume-armed',
+          sessionId: target.sessionId,
+          goalId: target.goal?.id ?? null,
+        });
       } catch (error) {
         log.warn(`could not resume ${target.sessionId}: ${safeErrorMessage(error)}`);
         await recordEvent(config, {
@@ -853,7 +862,7 @@ async function runTool(ctx, rawArgs, exec, deps) {
   if (exec.signal?.aborted) return fail('cancelled', '重启请求在安排前被取消，未重启。');
 
   const continuationId = randomUUID();
-  const goal = config.resumeGoals ? resolveGoalFor(ctx, agent, targetSessionId) : null;
+  const goal = config.resumeGoals ? await resolveGoalFor(ctx, agent, targetSessionId) : null;
   let entry;
   try {
     entry = await deps.schedule.create(
@@ -1033,13 +1042,32 @@ async function markExpectedExit(config, log) {
  * @param sessionId - Session the continuation will resume.
  * @returns Goal summary, or null.
  */
-function resolveGoalFor(ctx, callerAgent, sessionId) {
+async function resolveGoalFor(ctx, callerAgent, sessionId) {
   const own = callerAgent?.session?.id;
-  if (own === sessionId) return readActiveGoal(ctx, callerAgent);
+  const agent = own === sessionId
+    ? callerAgent
+    : (() => {
+      try {
+        const registry = typeof ctx?.get === 'function' ? ctx.get('agents') : undefined;
+        return typeof registry?.get === 'function' ? registry.get(sessionId) : undefined;
+      } catch {
+        return undefined;
+      }
+    })();
+  const live = await readActiveGoal(ctx, agent);
+  if (live !== null) return live;
+  // Fall back to the durable log: the service is unavailable for sessions with
+  // no live agent, and the log is the only authority anyway.
   try {
-    const registry = typeof ctx?.get === 'function' ? ctx.get('agents') : undefined;
-    const target = typeof registry?.get === 'function' ? registry.get(sessionId) : undefined;
-    return readActiveGoal(ctx, target);
+    const persistence = typeof ctx?.get === 'function' ? ctx.get('sessionPersistence') : undefined;
+    if (persistence === undefined || typeof persistence.open !== 'function') return null;
+    const handle = await persistence.open(sessionId, 'read');
+    try {
+      const read = await handle.read(0, undefined);
+      return readGoalFromEvents(Array.isArray(read?.events) ? read.events : []);
+    } finally {
+      await handle.close?.().catch(() => {});
+    }
   } catch {
     return null;
   }
@@ -1095,7 +1123,7 @@ async function armOtherSessions(ctx, deps, { continuationId, reason, tool, exclu
 
   const armed = [];
   for (const candidate of candidates) {
-    const goal = config.resumeGoals ? readActiveGoal(ctx, candidate.agent) : null;
+    const goal = config.resumeGoals ? (candidate.goal ?? await readActiveGoal(ctx, candidate.agent)) : null;
     try {
       const entry = await deps.schedule.create(
         {
@@ -1379,7 +1407,7 @@ async function runColdBoot(ctx, rawArgs, exec, deps) {
   }
 
   const continuationId = randomUUID();
-  const goal = config.resumeGoals ? resolveGoalFor(ctx, agent, targetSessionId) : null;
+  const goal = config.resumeGoals ? await resolveGoalFor(ctx, agent, targetSessionId) : null;
   const fallbackSeconds = coldBoot.shutdownGraceSeconds
     + coldBoot.powerCutDelaySeconds
     + coldBoot.outageSeconds

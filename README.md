@@ -375,6 +375,28 @@ the state instead and wait for the user.
 
 > 插件只把身份和目标写进提示词，不代替模型恢复：resume 是显式的授权动作，应由被恢复的那一轮自己决定。
 
+## goal 在重启后继续
+
+goal 的**持久状态**（目标、阶段、修订号、轮次）存在会话日志里，重启后还在；但**自动续跑权限**
+是进程内的，每次 `agent/created` 都会把它 disarm。也就是说重启之后 goal 停在原地，直到有人显式
+`update_goal action: "resume"`。
+
+插件做三件事：
+
+1. **重启前捕获**：把目标会话的活跃 goal 写进续跑记录（`cold-boot-armed` / `reboot-spawned`
+   事件里的 `goal` 字段），续跑提示里附上 goal id、修订号和目标，并要求模型先 `get_goal` 再用
+   返回的 `goal_id`/`revision` 调 `update_goal resume`。
+2. **崩溃后续跑也带上**：崩溃恢复的提示同样附 goal 段落——崩溃和重启一样会 disarm。
+3. **空闲的 goal 会话也算"有活"**：goal 是按轮次驱动的，两轮之间 agent 是 idle 的。旧逻辑只看
+   `turn|job|subagent`，于是这种会话在重启后不会被恢复。现在"有活跃 goal"本身就算有工作。
+
+读取 goal 有两个来源：
+
+- 优先 `ctx.get('goals').get(agent)`。注意 `dsh-goal` 是 `TypertRemoteService`，经代理时
+  `get()` 返回 **Promise**——早期版本按同步值读 `.phase`，于是 187 次重启全是 `goal: null`。
+- 兜底直接折叠会话日志里的 `goal/change` 事件（`readGoalFromEvents`）：日志才是唯一权威，
+  没有活跃 agent 的会话也能读。
+
 ## DSH 意外退出后的续跑
 
 DSH 自己就有这个判据：恢复会话时调用 `interruptedTurnClosers`（`@deepseek-ai/dsh-session` 的

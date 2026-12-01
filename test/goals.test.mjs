@@ -9,7 +9,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { buildGoalPrompt, publicGoal, readActiveGoal } from '../lib/goals.js';
+import { buildGoalPrompt, publicGoal, readActiveGoal, readGoalFromEvents } from '../lib/goals.js';
 
 /**
  * Build a fake live agent.
@@ -49,8 +49,8 @@ const ACTIVE_VIEW = {
   activation: 'disarmed',
 };
 
-test('an active goal is carried over with its exact revision', () => {
-  const goal = readActiveGoal(scope({ a: ACTIVE_VIEW }), agent('a'));
+test('an active goal is carried over with its exact revision', async () => {
+  const goal = await readActiveGoal(scope({ a: ACTIVE_VIEW }), agent('a'));
   assert.equal(goal.id, 'goal-1');
   assert.equal(goal.revision, 7);
   assert.equal(goal.objective, '把 NVLink 全部训练到 Gen4');
@@ -60,21 +60,21 @@ test('an active goal is carried over with its exact revision', () => {
   assert.equal(goal.wasArmed, false);
 });
 
-test('paused, blocked, complete, and missing goals are ignored', () => {
+test('paused, blocked, complete, and missing goals are ignored', async () => {
   for (const phase of ['paused', 'blocked', 'complete']) {
-    const goal = readActiveGoal(scope({ a: { ...ACTIVE_VIEW, phase } }), agent('a'));
+    const goal = await readActiveGoal(scope({ a: { ...ACTIVE_VIEW, phase } }), agent('a'));
     assert.equal(goal, null, `${phase} must not be resumed`);
   }
-  assert.equal(readActiveGoal(scope({}), agent('a')), null);
+  assert.equal(await readActiveGoal(scope({}), agent('a')), null);
 });
 
-test('a composition without the goal service is inert', () => {
-  assert.equal(readActiveGoal({ get: () => undefined }, agent('a')), null);
-  assert.equal(readActiveGoal({}, agent('a')), null);
-  assert.equal(readActiveGoal(scope({}), undefined), null);
+test('a composition without the goal service is inert', async () => {
+  assert.equal(await readActiveGoal({ get: () => undefined }, agent('a')), null);
+  assert.equal(await readActiveGoal({}, agent('a')), null);
+  assert.equal(await readActiveGoal(scope({}), undefined), null);
 });
 
-test('a throwing goal service does not break the reboot', () => {
+test('a throwing goal service does not break the reboot', async () => {
   const ctx = {
     get: () => ({
       get: () => {
@@ -82,11 +82,11 @@ test('a throwing goal service does not break the reboot', () => {
       },
     }),
   };
-  assert.equal(readActiveGoal(ctx, agent('a')), null);
+  assert.equal(await readActiveGoal(ctx, agent('a')), null);
 });
 
-test('the prompt asks for get_goal then update_goal resume', () => {
-  const goal = readActiveGoal(scope({ a: ACTIVE_VIEW }), agent('a'));
+test('the prompt asks for get_goal then update_goal resume', async () => {
+  const goal = await readActiveGoal(scope({ a: ACTIVE_VIEW }), agent('a'));
   const lines = buildGoalPrompt(goal, { tool: 'system_reboot' }).join('\n');
   assert.match(lines, /Goal continuation:/);
   assert.match(lines, /goal id goal-1, revision 7/);
@@ -97,19 +97,19 @@ test('the prompt asks for get_goal then update_goal resume', () => {
   assert.match(lines, /stop|wait for the user/);
 });
 
-test('the prompt names the other chat for a sibling session', () => {
-  const goal = readActiveGoal(scope({ a: ACTIVE_VIEW }), agent('a'));
+test('the prompt names the other chat for a sibling session', async () => {
+  const goal = await readActiveGoal(scope({ a: ACTIVE_VIEW }), agent('a'));
   const lines = buildGoalPrompt(goal, { tool: 'system_reboot', ownChat: false }).join('\n');
   assert.match(lines, /another chat restarted the machine/);
 });
 
-test('no goal produces no extra prompt lines', () => {
+test('no goal produces no extra prompt lines', async () => {
   assert.deepEqual(buildGoalPrompt(null), []);
   assert.deepEqual(buildGoalPrompt(undefined), []);
 });
 
-test('the public goal hides nothing secret and survives JSON', () => {
-  const goal = readActiveGoal(scope({ a: ACTIVE_VIEW }), agent('a'));
+test('the public goal hides nothing secret and survives JSON', async () => {
+  const goal = await readActiveGoal(scope({ a: ACTIVE_VIEW }), agent('a'));
   const pub = publicGoal(goal);
   assert.deepEqual(pub, {
     id: 'goal-1',
@@ -121,4 +121,85 @@ test('the public goal hides nothing secret and survives JSON', () => {
   });
   assert.deepEqual(JSON.parse(JSON.stringify(pub)), pub);
   assert.equal(publicGoal(null), null);
+});
+
+test('the durable log fold tracks create, edit, block, resume, and clear', async () => {
+  const change = (operation, goal, extra = {}) => ({
+    type: 'goal/change',
+    data: {
+      kind: 'goal/change',
+      version: 1,
+      operation,
+      ...goal === null ? {} : { goal },
+      ...extra,
+    },
+  });
+  const goal = (phase, revision) => ({
+    id: 'goal-1',
+    revision,
+    objective: 'ship it',
+    phase,
+    maxGoalRounds: 256,
+  });
+
+  assert.equal(readGoalFromEvents([]), null);
+  assert.equal(readGoalFromEvents([{ type: 'turn/start' }]), null);
+
+  const created = [change('create', goal('active', 1), { roundsStarted: 2 })];
+  const active = readGoalFromEvents(created);
+  assert.equal(active.id, 'goal-1');
+  assert.equal(active.revision, 1);
+  assert.equal(active.roundsStarted, 2);
+  assert.equal(active.objective, 'ship it');
+
+  // Paused and blocked goals were stopped on purpose and must stay stopped.
+  assert.equal(readGoalFromEvents([...created, change('pause', goal('paused', 2))]), null);
+  assert.equal(readGoalFromEvents([...created, change('block', goal('blocked', 2))]), null);
+  assert.equal(readGoalFromEvents([...created, change('complete', goal('complete', 2))]), null);
+
+  // A later resume makes it active again.
+  const resumed = [...created, change('pause', goal('paused', 2)), change('resume', goal('active', 3))];
+  assert.equal(readGoalFromEvents(resumed).revision, 3);
+
+  // A clear tombstone removes it.
+  assert.equal(
+    readGoalFromEvents([...resumed, change('clear', null, { cleared: { id: 'goal-1', revision: 4 } })]),
+    null,
+  );
+});
+
+test('a remote goal service that returns a promise is understood', async () => {
+  // `dsh-goal` is a TypertRemoteService: through a proxy `get()` resolves
+  // asynchronously, and reading `.phase` off the promise is what silently made
+  // every reboot carry `goal: null`.
+  const ctx = {
+    get: () => ({
+      get: async () => ({ ...ACTIVE_VIEW }),
+    }),
+  };
+  const goal = await readActiveGoal(ctx, agent('a'));
+  assert.equal(goal.id, ACTIVE_VIEW.id);
+  assert.equal(goal.revision, ACTIVE_VIEW.revision);
+});
+
+test('an idle agent with an active goal still counts as busy', async () => {
+  const { collectOtherBusySessions } = await import('../lib/other-sessions.js');
+  const idleAgent = { id: 'idle', session: { id: 'idle' }, status: 'idle' };
+  const plainAgent = { id: 'plain', session: { id: 'plain' }, status: 'idle' };
+  const ctx = {
+    get(name) {
+      if (name === 'agents') return { list: () => [idleAgent, plainAgent] };
+      if (name === 'goals') {
+        return {
+          get: (target) => (target.id === 'idle' ? { ...ACTIVE_VIEW } : undefined),
+        };
+      }
+      return undefined;
+    },
+    waterfall: async () => [],
+  };
+  const found = await collectOtherBusySessions({ ctx, limit: 5 });
+  assert.deepEqual(found.map((entry) => entry.sessionId), ['idle']);
+  assert.deepEqual(found[0].activity, ['goal']);
+  assert.equal(found[0].goal.id, ACTIVE_VIEW.id);
 });
