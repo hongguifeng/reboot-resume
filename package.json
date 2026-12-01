@@ -1,6 +1,6 @@
 {
   "name": "@local/reboot-resume",
-  "version": "1.9.4",
+  "version": "1.9.5",
   "private": true,
   "description": "Lets the agent reboot the computer and automatically continue the interrupted session after DSH restarts.",
   "type": "module",
@@ -24,7 +24,7 @@
     }
   },
   "scripts": {
-    "test": "node --test test/",
+    "test": "node --test --test-concurrency=1 test/",
     "probe": "node tools/probe.mjs"
   }
 }

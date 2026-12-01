@@ -57,8 +57,34 @@ test('a dead owner is scanned; a live one is not', () => {
   const same = planScan({ marker: marker({ pid: process.pid }), currentPid: process.pid, currentBootId: 'b' });
   assert.equal(same.reason, 'same-process');
 
-  const alive = planScan({ marker: marker({ pid: process.ppid }), currentPid: process.pid, currentBootId: 'b' });
+  const alive = planScan({
+    marker: marker({ pid: process.ppid, bootId: 'b' }),
+    currentPid: process.pid,
+    currentBootId: 'b',
+  });
   assert.equal(alive.reason, 'previous-owner-alive');
+});
+
+test('a recycled pid after a reboot does not hide the crash', () => {
+  // The pid in the marker is alive again because the number was reused by an
+  // unrelated process started during boot; the boot id proves it is not the
+  // owner.
+  const plan = planScan({
+    marker: marker({ pid: process.ppid, bootId: 'previous-boot' }),
+    currentPid: process.pid,
+    currentBootId: 'this-boot',
+  });
+  assert.equal(plan.scan, true);
+  assert.equal(plan.reason, 'new-boot');
+
+  // Within the same boot the pid really does mean another live instance.
+  const sameBoot = planScan({
+    marker: marker({ pid: process.ppid, bootId: 'this-boot' }),
+    currentPid: process.pid,
+    currentBootId: 'this-boot',
+  });
+  assert.equal(sameBoot.scan, false);
+  assert.equal(sameBoot.reason, 'previous-owner-alive');
 });
 
 test('a machine reboot is still an unexpected exit', () => {
