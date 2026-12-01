@@ -48,6 +48,7 @@ import {
   buildGoalResumePrompt,
   publicGoal,
   readActiveGoal,
+  readActiveGoalInfo,
   readGoalFromEvents,
   readGoalProjection,
 } from './lib/goals.js';
@@ -1093,14 +1094,14 @@ async function resolveGoalFor(ctx, callerAgent, sessionId) {
         return undefined;
       }
     })();
-  const live = await readActiveGoal(ctx, agent);
-  if (live !== null) return { goal: live, source: 'service' };
+  const live = await readActiveGoalInfo(ctx, agent);
+  if (live.goal !== null) return { goal: live.goal, source: 'service' };
   // The goal service may be out of reach from the agent scope; its projection
   // is folded from the same in-memory log and needs no service lookup.
   const projected = readGoalProjection(ctx, agent);
-  if (projected !== null) return { goal: projected, source: 'projection' };
+  if (projected !== null) return { goal: projected, source: 'projection', probe: { service: live.reason } };
   // Last resort: the durable log, which is the only authority anyway.
-  const probe = { service: agent === undefined ? 'no-agent' : 'no-goal' };
+  const probe = { service: live.reason };
   try {
     const persistence = typeof ctx?.get === 'function' ? ctx.get('sessionPersistence') : undefined;
     if (persistence === undefined || typeof persistence.open !== 'function') {
