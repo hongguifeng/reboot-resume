@@ -314,16 +314,14 @@ function startCrashWatch(ctx, deps) {
 
   /** Write one liveness beat for this process. */
   const beat = async () => {
-    // Preserve an armed expected exit: a beat that follows
-    // `markExpectedExit` must not make the coming reboot look like a crash.
-    const previous = await readMarker(markerFile).catch(() => null);
+    // Always write a clean marker: an `expectedExitAt` left by this process
+    // survives only if it was set after the last beat, which is exactly the
+    // case the shutdown it describes. Carrying one over a fresh start would let
+    // an old reboot mask the next real crash.
     await writeMarker(markerFile, {
       pid: process.pid,
       bootId,
       at: new Date().toISOString(),
-      ...(typeof previous?.expectedExitAt === 'string'
-        ? { expectedExitAt: previous.expectedExitAt }
-        : {}),
     }).catch((error) => log.warn(`could not write the liveness marker: ${safeErrorMessage(error)}`));
   };
 

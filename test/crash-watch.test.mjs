@@ -67,8 +67,9 @@ test('a machine reboot is still an unexpected exit', () => {
 
 test('no marker and an armed reboot both suppress the scan', () => {
   assert.equal(planScan({ marker: null, currentPid: process.pid, currentBootId: 'b' }).reason, 'no-marker');
+  const beat = new Date().toISOString();
   const expected = planScan({
-    marker: marker({ expectedExitAt: new Date().toISOString() }),
+    marker: marker({ at: beat, expectedExitAt: beat }),
     currentPid: process.pid,
     currentBootId: 'b',
   });
@@ -76,11 +77,40 @@ test('no marker and an armed reboot both suppress the scan', () => {
   assert.equal(expected.reason, 'expected-exit');
 
   const stale = planScan({
-    marker: marker({ expectedExitAt: new Date(Date.now() - 3 * 60 * 60 * 1000).toISOString() }),
+    marker: marker({ at: beat, expectedExitAt: new Date(Date.now() - 3 * 60 * 60 * 1000).toISOString() }),
     currentPid: process.pid,
     currentBootId: 'b',
   });
   assert.equal(stale.scan, true);
+});
+
+test('a stale expected exit from an earlier reboot does not mask a crash', () => {
+  // The bug seen in the field: an expected exit declared at 13:09, a new
+  // process keeps beating until it crashes at 13:13. The old timestamp must not
+  // make that later death look deliberate.
+  const now = Date.now();
+  const plan = planScan({
+    marker: marker({
+      at: new Date(now).toISOString(),
+      expectedExitAt: new Date(now - 4 * 60 * 1000).toISOString(),
+    }),
+    currentPid: process.pid,
+    currentBootId: 'old-boot',
+  });
+  assert.equal(plan.scan, true);
+  assert.equal(plan.reason, 'process-gone');
+
+  // An expected exit with no beat after it means the process died right after
+  // arming the reboot, which is the case it describes.
+  const armed = planScan({
+    marker: marker({
+      at: new Date(now - 30 * 1000).toISOString(),
+      expectedExitAt: new Date(now - 20 * 1000).toISOString(),
+    }),
+    currentPid: process.pid,
+    currentBootId: 'b',
+  });
+  assert.equal(armed.reason, 'expected-exit');
 });
 
 test('the open-turn rule matches turn/start without turn/end', () => {
