@@ -377,29 +377,44 @@ the state instead and wait for the user.
 
 ## DSH 意外退出后的续跑
 
-DSH 被强杀、崩溃、或关机超时被 SIGKILL 时，正在跑的 turn 会被下次启动的会话修复补一条
-`turn/end(reason: interrupted)` —— 日志因此"看起来是正常闭合的"，事后没法只靠日志判断。
-插件改成**事前留痕**：
+DSH 自己就有这个判据：恢复会话时调用 `interruptedTurnClosers`（`@deepseek-ai/dsh-session` 的
+`repair.ts`），把没闭合的 turn 补上 `step/end`、`turn/end(reason: interrupted)`，客户端随后显示
+"DSH 进程在本轮完成前退出"。这是一个**对持久化日志的纯函数**，插件直接沿用同一规则，不再另造一套
+"当时正在跑"的状态：
 
-1. 进程运行期间，把"当前有 turn 正在跑"的会话写进
-   `$DSH_HOME/reboot-resume/<profile>/crash-watch.json`（`pid`、`bootId`、`sessions`）；
-2. **正常退出**时插件的 dispose 会删掉这个文件；
-3. 插件自己安排的重启/冷启动会先写 `expectedExitAt`，不会被误判；
-4. 下次启动读到残留文件、且记录的 pid 已经不存在（或 bootId 变了）→ 判定为意外退出，
-   给其中每个会话建一条计划任务（15s、20s… 错开），投递通用续跑提示。
+> 日志里最后一个 turn 边界是 `turn/start`（没有对应的 `turn/end`） → 这个 turn 被中断了。
+
+### 为什么要一个标记文件
+
+日志本身答不了两个问题，所以插件额外维护一个极小的 `crash-watch.json`：
+
+| 问题 | 处理 |
+| --- | --- |
+| 该读哪些会话的日志？ | 全量读不可行（本机 111 个会话，单个最大 9 MB 压缩）。标记文件每 30 秒写一次"我还活着"的时间戳，只扫描该时间点前后 10 分钟内改动过的日志文件 |
+| 退出是有意的吗？ | 正常退出时插件的 dispose 删除标记；插件自己安排的重启/冷启动会先写 `expectedExitAt`，15 分钟内不触发扫描 |
 
 判定表：
 
-| 状态文件 | 结论 |
+| 标记文件 | 结论 |
 | --- | --- |
-| 不存在 | 上次是干净退出，什么都不做 |
+| 不存在 | 上次是干净退出，不扫描 |
+| pid 仍存活 | 另一个实例在用，不碰 |
 | `expectedExitAt` 在 15 分钟内 | 是本插件安排的重启，已有续跑记录，跳过 |
-| `pid` 仍存活 | 另一个实例在用，不碰 |
-| `sessions` 为空 | 退出时没有在跑的任务，什么都不做 |
-| 其余 | **意外退出**，恢复这些会话 |
+| 其余 | **读候选日志**，用上面的规则判定 |
 
-续跑提示会明确说明：进程在 turn 完成前退出、turn 在重启时被关闭、未完成的工具调用结果未知，
-因此**有副作用的操作必须先核实外部状态再重试**。
+### 恢复动作
+
+对每个"最后 turn 未闭合"的会话建一条计划任务（15s、20s… 错开），投递通用提示：
+
+```text
+[Automatic continuation after an interrupted turn / 中断后续跑 <id>]
+The previous DeepSeek Harness process exited before this turn finished ...
+Unfinished tool calls have unknown results. Before retrying anything that may have side effects
+(file writes, git push, system changes, deployments), verify the current external state first ...
+```
+
+去重：`pending.json` 已覆盖的会话不重复恢复；最近 15 分钟恢复过的会话记录在
+`crash-watch-handled.json`，两次快速重启不会重复投递；已经在本进程里活跃的会话不算遗留。
 
 配置：
 
@@ -409,8 +424,8 @@ DSH 被强杀、崩溃、或关机超时被 SIGKILL 时，正在跑的 turn 会�
 | `maxInterruptedSessions` | `5` | 单次最多恢复几个会话（0–20）。 |
 | `interruptedSessionPrompt` | `''` | 追加到每条中断续跑提示末尾的额外指令。 |
 
-去重：重启流程已经覆盖的会话（`pending.json` 的主目标与 `siblings`）不会重复恢复。
-局限：只记录**正在跑 turn 的会话**；纯后台任务、子代理的完成度不在记录范围内。
+局限：只处理"日志末尾 turn 未闭合"的会话；一个崩溃前刚结束、但工具结果未落盘的 turn 不会被识别
+（那种情况下 DSH 自己的 repair 也只补 turn/end，不会重跑）。
 
 ## polkit 权限（重启 / 关机被挡时看这里）
 
@@ -538,7 +553,7 @@ node tools/probe.mjs status --host 192.168.8.x --token <32位token>
 - `lib/cold-boot.js`：冷启动前置检查、恢复策略、恢复命令执行。
 - `lib/other-sessions.js`：发现被重启打断的其他会话，生成通用续跑提示词。
 - `lib/goals.js`：重启前记录活跃 goal，让续跑那一轮重新 rearm。
-- `lib/crash-watch.js`：意外退出检测（pid/bootId + 退出标记）与中断续跑提示。
+- `lib/crash-watch.js`：按 DSH 自己的 turn 配平规则检测中断，生成续跑提示。
 - `tools/probe.mjs`：不进 DSH 也能用的探针（session/login/list/status/on/off）。
 - `test/`：假插座 + 假 Cordis 上下文的协议与流程测试（`node --test test/`）。
 - `cordis.patch.yml`：bundle 的 Loader patch。

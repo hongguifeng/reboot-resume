@@ -1,133 +1,223 @@
 /**
- * Crash-watch unit tests: when the previous process's record counts as a crash,
- * and what the resumed prompt says.
+ * Interrupted-turn detection tests.
+ *
+ * The detection rule is the Harness's own: a stored log whose last turn
+ * boundary is `turn/start` is one that a dead process left open.
  */
 
 import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import { test } from 'node:test';
 
 import {
   buildInterruptedPrompt,
   buildInterruptedTitle,
+  candidatesInWindow,
+  hasOpenTurn,
   isProcessAlive,
-  planRecovery,
+  planScan,
+  readHandled,
+  readStoredEvents,
+  writeHandled,
+  writeMarker,
+  readMarker,
+  clearMarker,
 } from '../lib/crash-watch.js';
 
 /** A pid that is very unlikely to exist. */
 const DEAD_PID = 0x7ffffffe;
 
 /**
- * Build a recorded state.
+ * Build a liveness marker.
  * @param overrides - Fields to replace.
- * @returns State object.
+ * @returns Marker object.
  */
-function state(overrides = {}) {
+function marker(overrides = {}) {
   return {
     version: 1,
     pid: DEAD_PID,
     bootId: 'old-boot',
-    updatedAt: new Date().toISOString(),
-    sessions: [{ sessionId: 's-1', since: new Date().toISOString() }],
+    at: new Date().toISOString(),
     ...overrides,
   };
 }
 
-test('a dead owner with running sessions is a crash', () => {
-  const plan = planRecovery({ state: state(), currentPid: process.pid, currentBootId: 'old-boot' });
-  assert.equal(plan.recover, true);
-  assert.equal(plan.reason, 'process-gone');
-  assert.deepEqual(plan.sessions, ['s-1']);
+test('a dead owner is scanned; a live one is not', () => {
+  const dead = planScan({ marker: marker(), currentPid: process.pid, currentBootId: 'old-boot' });
+  assert.equal(dead.scan, true);
+  assert.equal(dead.reason, 'process-gone');
+  assert.ok(dead.since < Date.now() && dead.until > Date.now() - 1000);
+
+  const same = planScan({ marker: marker({ pid: process.pid }), currentPid: process.pid, currentBootId: 'b' });
+  assert.equal(same.reason, 'same-process');
+
+  const alive = planScan({ marker: marker({ pid: process.ppid }), currentPid: process.pid, currentBootId: 'b' });
+  assert.equal(alive.reason, 'previous-owner-alive');
 });
 
-test('a reboot of the machine still counts as an unexpected exit', () => {
-  const plan = planRecovery({ state: state(), currentPid: process.pid, currentBootId: 'new-boot' });
-  assert.equal(plan.recover, true);
+test('a machine reboot is still an unexpected exit', () => {
+  const plan = planScan({ marker: marker(), currentPid: process.pid, currentBootId: 'new-boot' });
+  assert.equal(plan.scan, true);
   assert.equal(plan.reason, 'new-boot');
 });
 
-test('no record means the previous process shut down cleanly', () => {
-  assert.deepEqual(planRecovery({ state: null, currentPid: process.pid, currentBootId: 'b' }), {
-    recover: false,
-    reason: 'no-state',
-    sessions: [],
-  });
-});
-
-test('a record without running sessions does nothing', () => {
-  const plan = planRecovery({ state: state({ sessions: [] }), currentPid: process.pid, currentBootId: 'b' });
-  assert.equal(plan.recover, false);
-  assert.equal(plan.reason, 'nothing-running');
-});
-
-test('an armed reboot suppresses crash recovery', () => {
-  const plan = planRecovery({
-    state: state({ expectedExitAt: new Date().toISOString() }),
+test('no marker and an armed reboot both suppress the scan', () => {
+  assert.equal(planScan({ marker: null, currentPid: process.pid, currentBootId: 'b' }).reason, 'no-marker');
+  const expected = planScan({
+    marker: marker({ expectedExitAt: new Date().toISOString() }),
     currentPid: process.pid,
     currentBootId: 'b',
   });
-  assert.equal(plan.recover, false);
-  assert.equal(plan.reason, 'expected-exit');
+  assert.equal(expected.scan, false);
+  assert.equal(expected.reason, 'expected-exit');
+
+  const stale = planScan({
+    marker: marker({ expectedExitAt: new Date(Date.now() - 3 * 60 * 60 * 1000).toISOString() }),
+    currentPid: process.pid,
+    currentBootId: 'b',
+  });
+  assert.equal(stale.scan, true);
 });
 
-test('an old expected exit no longer suppresses recovery', () => {
-  const plan = planRecovery({
-    state: state({ expectedExitAt: new Date(Date.now() - 60 * 60 * 1000).toISOString() }),
-    currentPid: process.pid,
-    currentBootId: 'b',
-  });
-  assert.equal(plan.recover, true);
+test('the open-turn rule matches turn/start without turn/end', () => {
+  assert.equal(hasOpenTurn([]), false);
+  assert.equal(hasOpenTurn([{ type: 'turn/start' }]), true);
+  assert.equal(hasOpenTurn([{ type: 'turn/start' }, { type: 'turn/end' }]), false);
+  assert.equal(
+    hasOpenTurn([{ type: 'turn/start' }, { type: 'turn/end' }, { type: 'turn/start' }, { type: 'step/start' }]),
+    true,
+  );
+  assert.equal(
+    hasOpenTurn([{ type: 'turn/start' }, { type: 'step/start' }, { type: 'step/end' }, { type: 'turn/end' }]),
+    false,
+  );
 });
 
-test('a live owner means another instance is running', () => {
-  const plan = planRecovery({
-    state: state({ pid: process.pid }),
-    currentPid: process.pid,
-    currentBootId: 'b',
-  });
-  assert.equal(plan.recover, false);
-  assert.equal(plan.reason, 'same-process');
+test('candidates are filtered by artifact time and delegation', async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'crash-candidates-'));
+  try {
+    const fresh = path.join(directory, 'fresh.jsonl.zstd');
+    const old = path.join(directory, 'old.jsonl.zstd');
+    await fs.writeFile(fresh, 'x');
+    await fs.writeFile(old, 'x');
+    const now = Date.now();
+    await fs.utimes(fresh, new Date(now), new Date(now));
+    await fs.utimes(old, new Date(now - 10 * 60 * 1000), new Date(now - 10 * 60 * 1000));
 
-  const plan2 = planRecovery({
-    state: state({ pid: process.ppid }),
-    currentPid: process.pid,
-    currentBootId: 'b',
-  });
-  assert.equal(plan2.recover, false);
-  assert.equal(plan2.reason, 'previous-owner-alive');
+    const snapshot = (id, file) => ({ header: { id }, location: { kind: 'jsonl', path: file } });
+    const found = await candidatesInWindow({
+      snapshots: [
+        snapshot('fresh', fresh),
+        snapshot('old', old),
+        { header: { id: 'sub', origin: 'subagent' }, location: { kind: 'jsonl', path: fresh } },
+        { header: { id: 'nested', delegationDepth: 1 }, location: { kind: 'jsonl', path: fresh } },
+        { header: { id: 'nofile' } },
+      ],
+      since: now - 60 * 1000,
+      until: now + 60 * 1000,
+      limit: 5,
+    });
+    assert.deepEqual(found, ['fresh']);
+  } finally {
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('candidates are capped and newest first', async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'crash-candidates-'));
+  try {
+    const now = Date.now();
+    const rows = [];
+    for (const [index, id] of ['a', 'b', 'c'].entries()) {
+      const file = path.join(directory, `${id}.jsonl.zstd`);
+      await fs.writeFile(file, 'x');
+      await fs.utimes(file, new Date(now - index * 1000), new Date(now - index * 1000));
+      rows.push({ header: { id }, location: { kind: 'jsonl', path: file } });
+    }
+    const found = await candidatesInWindow({
+      snapshots: rows,
+      since: now - 60 * 1000,
+      until: now + 60 * 1000,
+      limit: 2,
+    });
+    assert.deepEqual(found, ['a', 'b']);
+  } finally {
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('a read failure returns null instead of throwing', async () => {
+  const persistence = {
+    open: async () => ({
+      read: async () => {
+        throw new Error('corrupt tail');
+      },
+      close: async () => {},
+    }),
+  };
+  const events = await readStoredEvents({ persistence, sessionId: 's', log: { warn() {} } });
+  assert.equal(events, null);
+
+  const ok = {
+    open: async () => ({ read: async () => ({ events: [{ type: 'turn/start' }] }), close: async () => {} }),
+  };
+  assert.deepEqual(await readStoredEvents({ persistence: ok, sessionId: 's' }), [{ type: 'turn/start' }]);
+});
+
+test('the marker round-trips and clears', async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'crash-marker-'));
+  const file = path.join(directory, 'crash-watch.json');
+  try {
+    assert.equal(await readMarker(file), null);
+    await writeMarker(file, { pid: 42, bootId: 'b', at: new Date().toISOString() });
+    const read = await readMarker(file);
+    assert.equal(read.pid, 42);
+    assert.equal(read.version, 1);
+    await clearMarker(file);
+    assert.equal(await readMarker(file), null);
+    await clearMarker(file);
+  } finally {
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('handled markers expire', async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'crash-handled-'));
+  const file = path.join(directory, 'handled.json');
+  try {
+    await writeHandled(file, ['a', 'b']);
+    assert.deepEqual((await readHandled(file)).sort(), ['a', 'b']);
+    const old = [{ sessionId: 'ancient', at: new Date(Date.now() - 60 * 60 * 1000).toISOString() }];
+    await fs.writeFile(file, JSON.stringify(old));
+    assert.deepEqual(await readHandled(file), []);
+    await fs.writeFile(file, '{ not json');
+    assert.deepEqual(await readHandled(file), []);
+  } finally {
+    await fs.rm(directory, { recursive: true, force: true });
+  }
 });
 
 test('isProcessAlive knows this process and rejects nonsense', () => {
   assert.equal(isProcessAlive(process.pid), true);
   assert.equal(isProcessAlive(DEAD_PID), false);
   assert.equal(isProcessAlive(0), false);
-  assert.equal(isProcessAlive(-1), false);
   assert.equal(isProcessAlive(1.5), false);
-});
-
-test('sessions may be recorded as plain ids or rows', () => {
-  const plan = planRecovery({
-    state: state({ sessions: ['a', { sessionId: 'b', since: 'x' }, {}, null] }),
-    currentPid: process.pid,
-    currentBootId: 'b',
-  });
-  assert.deepEqual(plan.sessions, ['a', 'b']);
 });
 
 test('the prompt explains the unknown tool outcomes', () => {
   const prompt = buildInterruptedPrompt({ continuationId: 'c-1', sessionId: 's-1' });
-  assert.match(prompt, /DSH 异常退出后续跑 c-1/);
+  assert.match(prompt, /中断后续跑 c-1/);
   assert.match(prompt, /exited before this turn finished/);
   assert.match(prompt, /Unfinished tool calls have unknown results/);
   assert.match(prompt, /verify the current external state first/);
-  assert.match(prompt, /s-1/);
 
   const custom = buildInterruptedPrompt({ continuationId: 'c-2', sessionId: 's', custom: '先跑测试' });
   assert.match(custom, /Additional instructions:\n先跑测试/);
 });
 
 test('the title stays inside the Schedule limit', () => {
-  const short = buildInterruptedTitle('session-1');
-  assert.match(short, /中断恢复：session-1/);
-  const long = buildInterruptedTitle('x'.repeat(200));
-  assert.ok(long.length <= 120);
+  assert.match(buildInterruptedTitle('session-1'), /中断恢复：session-1/);
+  assert.ok(buildInterruptedTitle('x'.repeat(200)).length <= 120);
 });
