@@ -28,6 +28,14 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { effectiveTimings, normalizeColdBoot, planColdBoot, runRestoreCommand } from './lib/cold-boot.js';
+import {
+  buildInterruptedPrompt,
+  buildInterruptedTitle,
+  clearWatchState,
+  planRecovery,
+  readWatchState,
+  writeWatchState,
+} from './lib/crash-watch.js';
 import { buildGoalPrompt, publicGoal, readActiveGoal } from './lib/goals.js';
 import { buildOtherSessionPrompt, collectOtherBusySessions } from './lib/other-sessions.js';
 import { armJumpRestore, buildPowerRequest, preflightJump } from './lib/jump-host.js';
@@ -250,7 +258,185 @@ export function apply(ctx, rawConfig = {}) {
       });
       return () => {};
     }, 'reboot-resume: startup continuation check');
+
+    if (config.resumeInterruptedTurns && config.maxInterruptedSessions > 0) {
+      scoped.effect(() => startCrashWatch(scoped, deps), 'reboot-resume: crash watch');
+    }
   });
+}
+
+/**
+ * Resume the turns a previous DSH process left unfinished, then keep a record
+ * of what runs inside this process.
+ *
+ * The record is what makes a later crash detectable: it is written while turns
+ * run and removed on a clean dispose, so a leftover file means the process
+ * disappeared instead of shutting down.
+ *
+ * @param ctx - Host scope.
+ * @param deps - Resolved config, state path, logger, and Schedule service.
+ * @returns Disposer that clears the record, marking this exit as clean.
+ */
+function startCrashWatch(ctx, deps) {
+  const { config, stateFile: pendingFile, log, schedule } = deps;
+  const watchFile = path.join(config.pendingDir, 'crash-watch.json');
+  const sessions = new Map();
+  let bootId = null;
+  let saveTimer = null;
+  let heartbeatTimer = null;
+  let writing = Promise.resolve();
+  let disposed = false;
+  let owned = false;
+
+  /**
+   * Persist the current record.
+   * @returns Completion promise.
+   */
+  const flush = () => {
+    if (disposed && !owned) return Promise.resolve();
+    writing = writing.then(async () => {
+      if (!owned) return;
+      try {
+        await writeWatchState(watchFile, {
+          pid: process.pid,
+          bootId,
+          updatedAt: new Date().toISOString(),
+          sessions: [...sessions.entries()].map(([sessionId, since]) => ({ sessionId, since })),
+        });
+      } catch (error) {
+        log.warn(`could not write the crash-watch record: ${safeErrorMessage(error)}`);
+      }
+    });
+    return writing;
+  };
+
+  /** Schedule one debounced write. */
+  const scheduleSave = () => {
+    if (saveTimer !== null || !owned) return;
+    saveTimer = setTimeout(() => {
+      saveTimer = null;
+      void flush();
+    }, 500);
+    saveTimer.unref?.();
+  };
+
+  /**
+   * Resume one interrupted session.
+   * @param sessionId - Session whose turn was cut short.
+   * @param index - Position, used to spread the deliveries.
+   */
+  const resumeOne = async (sessionId, index) => {
+    await schedule.create(
+      {
+        title: buildInterruptedTitle(sessionId),
+        prompt: buildInterruptedPrompt({
+          continuationId: randomUUID(),
+          sessionId,
+          custom: config.interruptedSessionPrompt,
+        }),
+        timing: { kind: 'after', after_seconds: 15 + index * 5 },
+        target: { kind: 'session', sessionId },
+      },
+      undefined,
+    );
+  };
+
+  /**
+   * Recover the previous process's unfinished turns, then start recording.
+   */
+  const boot = async () => {
+    bootId = await readBootId();
+    const previous = await readWatchState(watchFile);
+    const plan = planRecovery({
+      state: previous,
+      currentPid: process.pid,
+      currentBootId: bootId,
+    });
+    if (plan.reason === 'previous-owner-alive') {
+      // Another live instance owns the record; leave it (and its sessions) alone.
+      log.info('another DSH instance owns the crash-watch record; not touching it');
+      return;
+    }
+
+    // Sessions already handled by a reboot continuation must not resume twice.
+    const covered = new Set();
+    const pending = await inspectState(pendingFile).catch(() => ({ kind: 'none' }));
+    if (pending.kind === 'pending') {
+      if (typeof pending.record.sessionId === 'string') covered.add(pending.record.sessionId);
+      for (const sibling of Array.isArray(pending.record.siblings) ? pending.record.siblings : []) {
+        if (typeof sibling?.sessionId === 'string') covered.add(sibling.sessionId);
+      }
+    }
+
+    if (plan.recover) {
+      const targets = plan.sessions
+        .filter((sessionId) => !covered.has(sessionId))
+        .slice(0, config.maxInterruptedSessions);
+      await recordEvent(config, {
+        event: 'crash-detected',
+        reason: plan.reason,
+        recordedSessions: plan.sessions.length,
+        targets,
+      });
+      for (const [index, sessionId] of targets.entries()) {
+        try {
+          await resumeOne(sessionId, index);
+          await recordEvent(config, { event: 'interrupted-resume-armed', sessionId });
+        } catch (error) {
+          log.warn(`could not resume ${sessionId}: ${safeErrorMessage(error)}`);
+          await recordEvent(config, {
+            event: 'interrupted-resume-failed',
+            sessionId,
+            message: safeErrorMessage(error),
+          });
+        }
+      }
+      if (targets.length > 0) {
+        log.info(`resumed ${targets.length} session(s) left behind by an unexpected exit`);
+      }
+    }
+
+    if (disposed) return;
+    await clearWatchState(watchFile).catch(() => {});
+    owned = true;
+
+    // Seed with whatever already runs, then follow every status transition.
+    const registry = typeof ctx.get === 'function' ? ctx.get('agents') : undefined;
+    if (typeof registry?.list === 'function') {
+      for (const agent of registry.list()) {
+        if (agent?.status !== 'running') continue;
+        const sessionId = agent.session?.id ?? agent.id;
+        if (typeof sessionId === 'string' && sessionId !== '') {
+          sessions.set(sessionId, new Date().toISOString());
+        }
+      }
+    }
+    if (typeof ctx.on === 'function') {
+      ctx.on('agent/status', ({ agent, status }) => {
+        const sessionId = agent?.session?.id ?? agent?.id;
+        if (typeof sessionId !== 'string' || sessionId === '') return;
+        if (status === 'running') sessions.set(sessionId, new Date().toISOString());
+        else sessions.delete(sessionId);
+        scheduleSave();
+      });
+    }
+    await flush();
+    heartbeatTimer = setInterval(() => void flush(), 60_000);
+    heartbeatTimer.unref?.();
+  };
+
+  void boot().catch((error) => {
+    log.warn(`crash-watch startup failed: ${safeErrorMessage(error)}`);
+    owned = false;
+  });
+
+  return () => {
+    disposed = true;
+    if (saveTimer !== null) clearTimeout(saveTimer);
+    if (heartbeatTimer !== null) clearInterval(heartbeatTimer);
+    // A clean exit removes the record; a crash leaves it for the next start.
+    if (owned) void clearWatchState(watchFile).catch(() => {});
+  };
 }
 
 /**
@@ -717,6 +903,7 @@ async function runTool(ctx, rawArgs, exec, deps) {
       scheduleId: String(entry.id),
       delaySeconds: config.rebootDelaySeconds,
     });
+    await markExpectedExit(config, log);
     spawnReboot(config, log);
   } catch (error) {
     await rollbackContinuations(deps, entry.id, others.armed, callerSessionId);
@@ -782,6 +969,26 @@ async function resolveAccount(ctx, coldBoot) {
     // A credential store that cannot answer simply leaves the values empty.
   }
   return { username, password };
+}
+
+/**
+ * Mark the crash-watch record as an expected exit.
+ *
+ * The reboot and cold-boot flows stop the process on purpose; without this the
+ * next start would treat those turns as a crash and resume them a second time,
+ * on top of the continuation the flow already armed.
+ *
+ * @param config - Resolved config carrying the state directory.
+ * @param log - Plugin logger.
+ */
+async function markExpectedExit(config, log) {
+  const watchFile = path.join(config.pendingDir, 'crash-watch.json');
+  const state = await readWatchState(watchFile).catch(() => null);
+  if (state === null) return;
+  await writeWatchState(watchFile, {
+    ...state,
+    expectedExitAt: new Date().toISOString(),
+  }).catch((error) => log.warn(`could not mark the expected exit: ${safeErrorMessage(error)}`));
 }
 
 /**
@@ -1298,6 +1505,7 @@ async function runColdBoot(ctx, rawArgs, exec, deps) {
       command: coldBoot.haltCommand.join(' '),
       graceSeconds: coldBoot.shutdownGraceSeconds,
     });
+    await markExpectedExit(config, log);
     (deps.spawnHalt ?? spawnHalt)(coldBoot, log);
   } catch (error) {
     await rollbackColdBoot(deps, entry.id, callerSessionId, others.armed);
@@ -2115,6 +2323,13 @@ function resolveConfig(rawConfig) {
     // all times, so it is not evidence of interrupted work; those sessions
     // continue on their own schedule.
     resumeScheduledSessions: source.resumeScheduledSessions === true,
+    // A process that disappeared mid-turn leaves a crash-watch record; the next
+    // start resumes those sessions with a generic prompt.
+    resumeInterruptedTurns: source.resumeInterruptedTurns !== false,
+    maxInterruptedSessions: clampInteger(source.maxInterruptedSessions, 5, 0, 20),
+    interruptedSessionPrompt: typeof source.interruptedSessionPrompt === 'string'
+      ? source.interruptedSessionPrompt.trim()
+      : '',
     coldBoot: normalizeColdBoot(source.coldBoot, { pendingDir }),
   };
 }

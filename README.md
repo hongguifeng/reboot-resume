@@ -375,6 +375,43 @@ the state instead and wait for the user.
 
 > 插件只把身份和目标写进提示词，不代替模型恢复：resume 是显式的授权动作，应由被恢复的那一轮自己决定。
 
+## DSH 意外退出后的续跑
+
+DSH 被强杀、崩溃、或关机超时被 SIGKILL 时，正在跑的 turn 会被下次启动的会话修复补一条
+`turn/end(reason: interrupted)` —— 日志因此"看起来是正常闭合的"，事后没法只靠日志判断。
+插件改成**事前留痕**：
+
+1. 进程运行期间，把"当前有 turn 正在跑"的会话写进
+   `$DSH_HOME/reboot-resume/<profile>/crash-watch.json`（`pid`、`bootId`、`sessions`）；
+2. **正常退出**时插件的 dispose 会删掉这个文件；
+3. 插件自己安排的重启/冷启动会先写 `expectedExitAt`，不会被误判；
+4. 下次启动读到残留文件、且记录的 pid 已经不存在（或 bootId 变了）→ 判定为意外退出，
+   给其中每个会话建一条计划任务（15s、20s… 错开），投递通用续跑提示。
+
+判定表：
+
+| 状态文件 | 结论 |
+| --- | --- |
+| 不存在 | 上次是干净退出，什么都不做 |
+| `expectedExitAt` 在 15 分钟内 | 是本插件安排的重启，已有续跑记录，跳过 |
+| `pid` 仍存活 | 另一个实例在用，不碰 |
+| `sessions` 为空 | 退出时没有在跑的任务，什么都不做 |
+| 其余 | **意外退出**，恢复这些会话 |
+
+续跑提示会明确说明：进程在 turn 完成前退出、turn 在重启时被关闭、未完成的工具调用结果未知，
+因此**有副作用的操作必须先核实外部状态再重试**。
+
+配置：
+
+| 字段 | 默认 | 说明 |
+| --- | --- | --- |
+| `resumeInterruptedTurns` | `true` | 总开关。 |
+| `maxInterruptedSessions` | `5` | 单次最多恢复几个会话（0–20）。 |
+| `interruptedSessionPrompt` | `''` | 追加到每条中断续跑提示末尾的额外指令。 |
+
+去重：重启流程已经覆盖的会话（`pending.json` 的主目标与 `siblings`）不会重复恢复。
+局限：只记录**正在跑 turn 的会话**；纯后台任务、子代理的完成度不在记录范围内。
+
 ## polkit 权限（重启 / 关机被挡时看这里）
 
 `system_reboot` / `system_cold_boot` 执行前都会用 `busctl ... CanReboot` / `CanPowerOff` 预检。
@@ -501,6 +538,7 @@ node tools/probe.mjs status --host 192.168.8.x --token <32位token>
 - `lib/cold-boot.js`：冷启动前置检查、恢复策略、恢复命令执行。
 - `lib/other-sessions.js`：发现被重启打断的其他会话，生成通用续跑提示词。
 - `lib/goals.js`：重启前记录活跃 goal，让续跑那一轮重新 rearm。
+- `lib/crash-watch.js`：意外退出检测（pid/bootId + 退出标记）与中断续跑提示。
 - `tools/probe.mjs`：不进 DSH 也能用的探针（session/login/list/status/on/off）。
 - `test/`：假插座 + 假 Cordis 上下文的协议与流程测试（`node --test test/`）。
 - `cordis.patch.yml`：bundle 的 Loader patch。

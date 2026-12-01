@@ -44,6 +44,13 @@
         # continue on their own schedule, so they get no generic continuation
         # unless this is true (and then only when they also show real work).
         resumeScheduledSessions: false
+        # A process that disappears mid-turn (killed, crashed, shutdown timeout)
+        # leaves a crash-watch record; the next start resumes those sessions with
+        # a generic prompt. A clean shutdown removes the record, and a reboot
+        # this plugin arranged is marked as expected, so neither resumes twice.
+        resumeInterruptedTurns: true
+        maxInterruptedSessions: 5
+        interruptedSessionPrompt: ''
         # Cold boot: cut mains power through a Wi-Fi smart plug, then let the
         # machine start from a true cold state. The machine cannot power itself
         # back on, so a restore path is required before anything is switched.
