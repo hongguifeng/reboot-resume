@@ -9,7 +9,13 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { buildGoalPrompt, publicGoal, readActiveGoal, readGoalFromEvents } from '../lib/goals.js';
+import {
+  buildGoalPrompt,
+  buildGoalResumePrompt,
+  publicGoal,
+  readActiveGoal,
+  readGoalFromEvents,
+} from '../lib/goals.js';
 
 /**
  * Build a fake live agent.
@@ -202,4 +208,14 @@ test('an idle agent with an active goal still counts as busy', async () => {
   assert.deepEqual(found.map((entry) => entry.sessionId), ['idle']);
   assert.deepEqual(found[0].activity, ['goal']);
   assert.equal(found[0].goal.id, ACTIVE_VIEW.id);
+});
+
+test('the goal-only continuation asks for an explicit rearm', async () => {
+  const goal = { ...ACTIVE_VIEW, roundsStarted: 4, maxGoalRounds: 256 };
+  const prompt = buildGoalResumePrompt(goal, { continuationId: 'c-9', sessionId: 's-9' });
+  assert.match(prompt, /目标恢复 c-9/);
+  assert.match(prompt, /active goal \(4\/256 rounds used\)/);
+  assert.match(prompt, new RegExp(goal.id));
+  assert.match(prompt, /`update_goal` with `action: "resume"`/);
+  assert.match(prompt, /If the reported phase is no longer `active`/);
 });

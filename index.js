@@ -43,7 +43,13 @@ import {
   writeMarker,
   writeScanState,
 } from './lib/crash-watch.js';
-import { buildGoalPrompt, publicGoal, readActiveGoal, readGoalFromEvents } from './lib/goals.js';
+import {
+  buildGoalPrompt,
+  buildGoalResumePrompt,
+  publicGoal,
+  readActiveGoal,
+  readGoalFromEvents,
+} from './lib/goals.js';
 import { buildOtherSessionPrompt, collectOtherBusySessions } from './lib/other-sessions.js';
 import { armJumpRestore, buildPowerRequest, preflightJump } from './lib/jump-host.js';
 import { plugStatus, readCache, resolvePlug } from './lib/plug.js';
@@ -295,6 +301,16 @@ async function readCoveredSessions(stateFile) {
 }
 
 /**
+ * Build the Schedule title for a chat whose goal was disarmed by a restart.
+ * @param sessionId - Session being resumed.
+ * @returns A bounded title.
+ */
+function buildGoalResumeTitle(sessionId) {
+  const title = `目标恢复：${String(sessionId).replace(/\s+/g, '')}`;
+  return title.length <= 120 ? title : `${title.slice(0, 119)}…`;
+}
+
+/**
  * Watch for a process that disappeared mid-turn and resume what it left open.
  *
  * The liveness marker only answers "when was the previous process last alive"
@@ -328,20 +344,21 @@ function startCrashWatch(ctx, deps) {
   };
 
   /**
-   * Arm the continuation for one interrupted session.
-   * @param sessionId - Session whose stored log ends inside a turn.
+   * Arm the continuation for one interrupted session or disarmed goal.
+   * @param target - Session id, interruption kind, and its active goal.
    * @param index - Position, used to stagger the deliveries.
-   * @param goal - Active goal read from that session's log, if any.
    */
-  const resumeOne = (sessionId, index, goal = null) => schedule.create(
+  const resumeOne = ({ sessionId, kind, goal }, index) => schedule.create(
     {
-      title: buildInterruptedTitle(sessionId),
-      prompt: buildInterruptedPrompt({
-        continuationId: randomUUID(),
-        sessionId,
-        custom: config.interruptedSessionPrompt,
-        goalLines: buildGoalPrompt(goal),
-      }),
+      title: kind === 'goal' ? buildGoalResumeTitle(sessionId) : buildInterruptedTitle(sessionId),
+      prompt: kind === 'goal'
+        ? buildGoalResumePrompt(goal, { continuationId: randomUUID(), sessionId })
+        : buildInterruptedPrompt({
+          continuationId: randomUUID(),
+          sessionId,
+          custom: config.interruptedSessionPrompt,
+          goalLines: buildGoalPrompt(goal),
+        }),
       timing: { kind: 'after', after_seconds: 15 + index * 5 },
       target: { kind: 'session', sessionId },
     },
@@ -421,12 +438,17 @@ function startCrashWatch(ctx, deps) {
       const boundary = lastTurnBoundary(events);
       // `open` was never repaired; `interrupted` was repaired when the session
       // was opened. Both mean the process died inside that turn.
-      if (boundary.state === 'closed') continue;
-      if (alreadyHandled({ handled, sessionId, lastSeq: boundary.seq })) continue;
-      // A crash disarms goal continuation too, and the log is where the durable
-      // goal lives, so carry it into the continuation prompt.
+      // A restart also disarms goal continuation, and a goal chat is idle
+      // between rounds, so an active goal is a reason to resume on its own.
       const goal = config.resumeGoals ? readGoalFromEvents(events) : null;
-      targets.push({ sessionId, lastSeq: boundary.seq, goal });
+      if (boundary.state === 'closed' && goal === null) continue;
+      if (alreadyHandled({ handled, sessionId, lastSeq: boundary.seq })) continue;
+      targets.push({
+        sessionId,
+        lastSeq: boundary.seq,
+        goal,
+        kind: boundary.state === 'closed' ? 'goal' : 'turn',
+      });
       if (targets.length >= config.maxInterruptedSessions) break;
     }
 
@@ -436,7 +458,7 @@ function startCrashWatch(ctx, deps) {
       since: new Date(plan.since).toISOString(),
       until: new Date(plan.until).toISOString(),
       candidates: candidates.length,
-      targets: targets.map((entry) => entry.sessionId),
+      targets: targets.map((entry) => `${entry.kind}:${entry.sessionId}`),
     });
     // Only a completed scan advances the anchor; a skipped or failed one must
     // stay recoverable on the next start.
@@ -444,11 +466,12 @@ function startCrashWatch(ctx, deps) {
     const resumed = [];
     for (const [index, target] of targets.entries()) {
       try {
-        await resumeOne(target.sessionId, index, target.goal);
+        await resumeOne(target, index);
         resumed.push(target);
         await recordEvent(config, {
           event: 'interrupted-resume-armed',
           sessionId: target.sessionId,
+          kind: target.kind,
           goalId: target.goal?.id ?? null,
         });
       } catch (error) {

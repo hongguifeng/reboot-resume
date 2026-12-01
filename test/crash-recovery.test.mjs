@@ -188,7 +188,7 @@ test('a log left open by the previous process is resumed', async () => {
     const marker = JSON.parse(await fs.readFile(path.join(directory, 'crash-watch.json'), 'utf8'));
     assert.equal(marker.pid, process.pid);
   } finally {
-    await fs.rm(directory, { recursive: true, force: true });
+    await fs.rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
   }
 });
 
@@ -227,7 +227,7 @@ test('a second interruption of the same session is resumed again', async () => {
     assert.equal(tasks[1].target.sessionId, 's');
   } finally {
     for (const dispose of disposers) dispose();
-    await fs.rm(directory, { recursive: true, force: true });
+    await fs.rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
   }
 });
 
@@ -256,7 +256,7 @@ test('the same interrupted tail is not resumed twice', async () => {
     assert.equal(tasks.length, 1);
   } finally {
     for (const dispose of disposers) dispose();
-    await fs.rm(directory, { recursive: true, force: true });
+    await fs.rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
   }
 });
 
@@ -271,7 +271,7 @@ test('an already-repaired interruption is still resumed', async () => {
     await waitFor(() => tasks.length === 1);
     assert.equal(tasks[0].target.sessionId, 'repaired');
   } finally {
-    await fs.rm(directory, { recursive: true, force: true });
+    await fs.rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
   }
 });
 
@@ -300,7 +300,7 @@ test('a delivered continuation does not re-arm the repaired tail', async () => {
     assert.equal(tasks.length, 1);
   } finally {
     for (const dispose of disposers) dispose();
-    await fs.rm(directory, { recursive: true, force: true });
+    await fs.rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
   }
 });
 
@@ -315,7 +315,7 @@ test('a closed log is not resumed', async () => {
     await new Promise((resolve) => setTimeout(resolve, 400));
     assert.equal(tasks.length, 0);
   } finally {
-    await fs.rm(directory, { recursive: true, force: true });
+    await fs.rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
   }
 });
 
@@ -344,7 +344,7 @@ test('sessions a reboot already covers are skipped', async () => {
     await waitFor(() => tasks.length === 1);
     assert.equal(tasks[0].target.sessionId, 'other');
   } finally {
-    await fs.rm(directory, { recursive: true, force: true });
+    await fs.rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
   }
 });
 
@@ -359,7 +359,7 @@ test('an armed reboot suppresses the scan', async () => {
     await new Promise((resolve) => setTimeout(resolve, 400));
     assert.equal(tasks.length, 0);
   } finally {
-    await fs.rm(directory, { recursive: true, force: true });
+    await fs.rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
   }
 });
 
@@ -376,7 +376,7 @@ test('no marker means nothing is scanned', async () => {
     const marker = JSON.parse(await fs.readFile(path.join(directory, 'crash-watch.json'), 'utf8'));
     assert.equal(marker.pid, process.pid);
   } finally {
-    await fs.rm(directory, { recursive: true, force: true });
+    await fs.rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
   }
 });
 
@@ -391,7 +391,7 @@ test('the switch disables the scan', async () => {
     await new Promise((resolve) => setTimeout(resolve, 400));
     assert.equal(tasks.length, 0);
   } finally {
-    await fs.rm(directory, { recursive: true, force: true });
+    await fs.rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
   }
 });
 
@@ -410,7 +410,7 @@ test('a dispose keeps the marker so a shutdown is still checked', async () => {
     const marker = JSON.parse(await fs.readFile(path.join(directory, 'crash-watch.json'), 'utf8'));
     assert.equal(marker.pid, process.pid);
   } finally {
-    await fs.rm(directory, { recursive: true, force: true });
+    await fs.rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
   }
 });
 
@@ -431,7 +431,7 @@ test('a beat preserves an armed expected exit', async () => {
     const after = JSON.parse(await fs.readFile(file, 'utf8'));
     assert.ok(typeof after.expectedExitAt === 'string');
   } finally {
-    await fs.rm(directory, { recursive: true, force: true });
+    await fs.rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
   }
 });
 
@@ -447,6 +447,6 @@ test('a session that is already live is not treated as a leftover', async () => 
     await new Promise((resolve) => setTimeout(resolve, 400));
     assert.equal(tasks.length, 0);
   } finally {
-    await fs.rm(directory, { recursive: true, force: true });
+    await fs.rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
   }
 });

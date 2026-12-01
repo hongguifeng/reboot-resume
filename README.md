@@ -389,6 +389,9 @@ goal 的**持久状态**（目标、阶段、修订号、轮次）存在会话�
 2. **崩溃后续跑也带上**：崩溃恢复的提示同样附 goal 段落——崩溃和重启一样会 disarm。
 3. **空闲的 goal 会话也算"有活"**：goal 是按轮次驱动的，两轮之间 agent 是 idle 的。旧逻辑只看
    `turn|job|subagent`，于是这种会话在重启后不会被恢复。现在"有活跃 goal"本身就算有工作。
+4. **崩溃恢复也认 goal**：扫描时，日志 turn 已闭合但仍有活跃 goal 的会话会收到一条"目标恢复"提示
+   （标题 `目标恢复：<会话>`），内容是 `get_goal` → `update_goal resume` → 继续目标。这类会话的
+   `interrupted-resume-armed` 事件里 `kind: "goal"`，其余是 `kind: "turn"`。
 
 读取 goal 有两个来源：
 
