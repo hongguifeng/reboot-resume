@@ -31,6 +31,7 @@ import { effectiveTimings, normalizeColdBoot, planColdBoot, runRestoreCommand } 
 import {
   buildInterruptedPrompt,
   buildInterruptedTitle,
+  alreadyHandled,
   candidatesInWindow,
   clearMarker,
   hasOpenTurn,
@@ -387,16 +388,19 @@ function startCrashWatch(ctx, deps) {
       until: plan.until,
       limit: config.maxInterruptedSessions * 3,
     });
-    const handled = new Set(await readHandled(handledFile));
+    const handled = await readHandled(handledFile);
     const registry = typeof ctx.get === 'function' ? ctx.get('agents') : undefined;
     const targets = [];
     for (const sessionId of candidates) {
-      if (covered.has(sessionId) || handled.has(sessionId)) continue;
+      if (covered.has(sessionId)) continue;
       // A session that is already live here is not a leftover from a crash.
       if (typeof registry?.get === 'function' && registry.get(sessionId) !== undefined) continue;
       const events = await readStoredEvents({ persistence, sessionId, log });
       if (events === null || !hasOpenTurn(events)) continue;
-      targets.push(sessionId);
+      const lastSeq = Number.isSafeInteger(events.at(-1)?.seq) ? events.at(-1).seq : -1;
+      // Skip only the exact tail already armed; a longer log is a new crash.
+      if (alreadyHandled({ handled, sessionId, lastSeq })) continue;
+      targets.push({ sessionId, lastSeq });
       if (targets.length >= config.maxInterruptedSessions) break;
     }
 
@@ -404,19 +408,19 @@ function startCrashWatch(ctx, deps) {
       event: 'interrupted-scan',
       reason: plan.reason,
       candidates: candidates.length,
-      targets,
+      targets: targets.map((entry) => entry.sessionId),
     });
     const resumed = [];
-    for (const [index, sessionId] of targets.entries()) {
+    for (const [index, target] of targets.entries()) {
       try {
-        await resumeOne(sessionId, index);
-        resumed.push(sessionId);
-        await recordEvent(config, { event: 'interrupted-resume-armed', sessionId });
+        await resumeOne(target.sessionId, index);
+        resumed.push(target);
+        await recordEvent(config, { event: 'interrupted-resume-armed', sessionId: target.sessionId });
       } catch (error) {
-        log.warn(`could not resume ${sessionId}: ${safeErrorMessage(error)}`);
+        log.warn(`could not resume ${target.sessionId}: ${safeErrorMessage(error)}`);
         await recordEvent(config, {
           event: 'interrupted-resume-failed',
-          sessionId,
+          sessionId: target.sessionId,
           message: safeErrorMessage(error),
         });
       }

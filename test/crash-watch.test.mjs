@@ -12,6 +12,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 
 import {
+  alreadyHandled,
   buildInterruptedPrompt,
   buildInterruptedTitle,
   candidatesInWindow,
@@ -183,20 +184,40 @@ test('the marker round-trips and clears', async () => {
   }
 });
 
-test('handled markers expire', async () => {
+test('handled records round-trip and expire', async () => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'crash-handled-'));
   const file = path.join(directory, 'handled.json');
   try {
-    await writeHandled(file, ['a', 'b']);
-    assert.deepEqual((await readHandled(file)).sort(), ['a', 'b']);
-    const old = [{ sessionId: 'ancient', at: new Date(Date.now() - 60 * 60 * 1000).toISOString() }];
-    await fs.writeFile(file, JSON.stringify(old));
-    assert.deepEqual(await readHandled(file), []);
+    await writeHandled(file, [{ sessionId: 'a', lastSeq: 10 }, { sessionId: 'b', lastSeq: 4 }]);
+    const read = await readHandled(file);
+    assert.equal(read.get('a').lastSeq, 10);
+    assert.equal(read.get('b').lastSeq, 4);
+
+    const stale = [{ sessionId: 'ancient', lastSeq: 1, at: new Date(Date.now() - 48 * 3600 * 1000).toISOString() }];
+    await fs.writeFile(file, JSON.stringify(stale));
+    assert.equal((await readHandled(file)).size, 0);
+
     await fs.writeFile(file, '{ not json');
-    assert.deepEqual(await readHandled(file), []);
+    assert.equal((await readHandled(file)).size, 0);
   } finally {
     await fs.rm(directory, { recursive: true, force: true });
   }
+});
+
+test('dedupe is per interruption, not per session', () => {
+  const handled = new Map([['s', { lastSeq: 10, at: Date.now() }]]);
+  // The same interrupted tail: nothing was appended since we armed.
+  assert.equal(alreadyHandled({ handled, sessionId: 's', lastSeq: 10 }), true);
+  assert.equal(alreadyHandled({ handled, sessionId: 's', lastSeq: 8 }), true);
+  // The log grew: the session ran again and was interrupted again.
+  assert.equal(alreadyHandled({ handled, sessionId: 's', lastSeq: 11 }), false);
+  // Unknown session.
+  assert.equal(alreadyHandled({ handled, sessionId: 'other', lastSeq: 1 }), false);
+});
+
+test('an old handled entry is retried so a lost delivery cannot block forever', () => {
+  const handled = new Map([['s', { lastSeq: 10, at: Date.now() - 2 * 3600 * 1000 }]]);
+  assert.equal(alreadyHandled({ handled, sessionId: 's', lastSeq: 10 }), false);
 });
 
 test('isProcessAlive knows this process and rejects nonsense', () => {

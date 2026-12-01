@@ -413,8 +413,19 @@ Unfinished tool calls have unknown results. Before retrying anything that may ha
 (file writes, git push, system changes, deployments), verify the current external state first ...
 ```
 
-去重：`pending.json` 已覆盖的会话不重复恢复；最近 15 分钟恢复过的会话记录在
-`crash-watch-handled.json`，两次快速重启不会重复投递；已经在本进程里活跃的会话不算遗留。
+去重按**中断点**判断，不是按会话或时间：`crash-watch-handled.json` 记录"为哪次中断排过续跑"，
+即当时日志的最后一个 `seq`。后续扫描时：
+
+- 日志 `seq` 没变 → 同一次中断，跳过（避免两次快速重启重复投递）；
+- 日志 `seq` 变大 → 会话又跑过并被再次中断 → **重新恢复**；
+- 超过 1 小时没变化 → 认为上次投递丢失，重新排。
+
+这个问题真实发生过：某个会话在 12:09 被恢复、12:15 又被中断，12:17 的扫描因为"15 分钟内处理过"
+而跳过它，任务没有继续。现在改为按中断点判定。
+
+另外：`pending.json` 已覆盖的会话不重复恢复；已经在本进程里活跃的会话不算遗留；
+如果中断的会话在扫描前就被打开（DSH 会补齐 `turn/end`），日志看起来已闭合，扫描无法识别——
+但扫描在启动后约 7 秒内完成，早于人工打开会话。
 
 配置：
 

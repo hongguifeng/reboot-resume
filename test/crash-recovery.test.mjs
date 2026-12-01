@@ -175,6 +175,74 @@ test('a log left open by the previous process is resumed', async () => {
   }
 });
 
+test('a second interruption of the same session is resumed again', async () => {
+  const directory = await makeDirectory();
+  const tasks = [];
+  const logs = { s: [...OPEN_LOG] };
+
+  /**
+   * Simulate one process start: fresh scope, fresh marker written by a dead pid.
+   * @returns Disposers registered by this boot.
+   */
+  const boot = async () => {
+    await fs.writeFile(
+      path.join(directory, 'crash-watch.json'),
+      `${JSON.stringify({ version: 1, pid: DEAD_PID, bootId: 'b', at: new Date().toISOString() })}\n`,
+    );
+    const persistence = await fakePersistence(logs, directory);
+    const scope = fakeScope({ schedule: fakeSchedule(tasks), persistence });
+    apply(scope.context, { pendingDir: directory, coldBoot: { enabled: false }, resumeInterruptedTurns: true });
+    return scope.disposers;
+  };
+
+  let disposers = await boot();
+  try {
+    await waitFor(() => tasks.length === 1);
+    assert.equal(tasks[0].target.sessionId, 's');
+
+    // The session resumes, runs, and is interrupted again: the log grows and
+    // still ends inside an open turn.
+    for (const dispose of disposers) dispose();
+    logs.s.push({ type: 'turn/start', seq: 10 }, { type: 'step/start', seq: 11 }, { type: 'tool/call', seq: 12 });
+
+    disposers = await boot();
+    await waitFor(() => tasks.length === 2);
+    assert.equal(tasks[1].target.sessionId, 's');
+  } finally {
+    for (const dispose of disposers) dispose();
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('the same interrupted tail is not resumed twice', async () => {
+  const directory = await makeDirectory();
+  const tasks = [];
+  const logs = { s: [...OPEN_LOG] };
+  const boot = async () => {
+    await fs.writeFile(
+      path.join(directory, 'crash-watch.json'),
+      `${JSON.stringify({ version: 1, pid: DEAD_PID, bootId: 'b', at: new Date().toISOString() })}\n`,
+    );
+    const persistence = await fakePersistence(logs, directory);
+    const scope = fakeScope({ schedule: fakeSchedule(tasks), persistence });
+    apply(scope.context, { pendingDir: directory, coldBoot: { enabled: false }, resumeInterruptedTurns: true });
+    return scope.disposers;
+  };
+
+  let disposers = await boot();
+  try {
+    await waitFor(() => tasks.length === 1);
+    for (const dispose of disposers) dispose();
+    // No new events: the log still shows the tail we already armed.
+    disposers = await boot();
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    assert.equal(tasks.length, 1);
+  } finally {
+    for (const dispose of disposers) dispose();
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});
+
 test('a closed log is not resumed', async () => {
   const directory = await makeDirectory();
   const tasks = [];
