@@ -21,7 +21,9 @@ import {
   isProcessAlive,
   planScan,
   readHandled,
+  readScanState,
   readStoredEvents,
+  writeScanState,
   writeHandled,
   writeMarker,
   readMarker,
@@ -65,8 +67,11 @@ test('a machine reboot is still an unexpected exit', () => {
   assert.equal(plan.reason, 'new-boot');
 });
 
-test('no marker and an armed reboot both suppress the scan', () => {
-  assert.equal(planScan({ marker: null, currentPid: process.pid, currentBootId: 'b' }).reason, 'no-marker');
+test('no anchor and an armed reboot both suppress the scan', () => {
+  assert.equal(
+    planScan({ marker: null, scanState: null, currentPid: process.pid, currentBootId: 'b' }).reason,
+    'no-anchor',
+  );
   const beat = new Date().toISOString();
   const expected = planScan({
     marker: marker({ at: beat, expectedExitAt: beat }),
@@ -82,6 +87,52 @@ test('no marker and an armed reboot both suppress the scan', () => {
     currentBootId: 'b',
   });
   assert.equal(stale.scan, true);
+});
+
+test('a missed scan is caught up from the previous scan anchor', () => {
+  const now = Date.now();
+  // No marker at all (removed, unreadable): the last completed scan still
+  // anchors the window, so an interruption is not lost.
+  const plan = planScan({
+    marker: null,
+    scanState: { version: 1, at: new Date(now - 60 * 1000).toISOString(), bootId: 'b' },
+    currentPid: process.pid,
+    currentBootId: 'b',
+    now,
+  });
+  assert.equal(plan.scan, true);
+  assert.equal(plan.reason, 'previous-scan');
+  assert.ok(plan.since <= now - 60 * 1000);
+
+  // The earlier of the two anchors wins, so an older interruption is included.
+  const both = planScan({
+    marker: { version: 1, pid: DEAD_PID, bootId: 'b', at: new Date(now - 5 * 60 * 1000).toISOString() },
+    scanState: { version: 1, at: new Date(now - 60 * 1000).toISOString(), bootId: 'b' },
+    currentPid: process.pid,
+    currentBootId: 'b',
+    now,
+  });
+  assert.ok(both.since <= now - 5 * 60 * 1000);
+});
+
+test('without any anchor nothing is scanned', () => {
+  const plan = planScan({ marker: null, scanState: null, currentPid: process.pid, currentBootId: 'b' });
+  assert.equal(plan.scan, false);
+  assert.equal(plan.reason, 'no-anchor');
+});
+
+test('the scan state round-trips', async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'crash-scan-'));
+  const file = path.join(directory, 'crash-watch-scan.json');
+  try {
+    assert.equal(await readScanState(file), null);
+    await writeScanState(file, { at: new Date().toISOString(), bootId: 'b' });
+    const read = await readScanState(file);
+    assert.equal(read.bootId, 'b');
+    assert.equal(read.version, 1);
+  } finally {
+    await fs.rm(directory, { recursive: true, force: true });
+  }
 });
 
 test('a stale expected exit from an earlier reboot does not mask a crash', () => {

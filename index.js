@@ -37,9 +37,11 @@ import {
   planScan,
   readHandled,
   readMarker,
+  readScanState,
   readStoredEvents,
   writeHandled,
   writeMarker,
+  writeScanState,
 } from './lib/crash-watch.js';
 import { buildGoalPrompt, publicGoal, readActiveGoal } from './lib/goals.js';
 import { buildOtherSessionPrompt, collectOtherBusySessions } from './lib/other-sessions.js';
@@ -353,8 +355,15 @@ function startCrashWatch(ctx, deps) {
     if (recoveryStarted) return;
     recoveryStarted = true;
     const previous = await readMarker(markerFile);
+    const scanStateFile = path.join(config.pendingDir, 'crash-watch-scan.json');
+    const previousScan = await readScanState(scanStateFile);
     bootId = await readBootId();
-    const plan = planScan({ marker: previous, currentPid: process.pid, currentBootId: bootId });
+    const plan = planScan({
+      marker: previous,
+      scanState: previousScan,
+      currentPid: process.pid,
+      currentBootId: bootId,
+    });
 
     // Replace the previous owner's marker before the (slow) scan so a crash
     // during recovery still leaves a usable timestamp.
@@ -363,16 +372,20 @@ function startCrashWatch(ctx, deps) {
     beatTimer.unref?.();
 
     if (!plan.scan) {
-      if (plan.reason !== 'no-marker' && plan.reason !== 'same-process') {
-        log.info(`interrupted-turn scan skipped: ${plan.reason}`);
-      }
+      // Recorded, not just logged: a skipped scan is exactly what made the
+      // earlier failures invisible.
+      await recordEvent(config, { event: 'interrupted-skip', reason: plan.reason });
       return;
     }
-    if (!config.resumeInterruptedTurns || config.maxInterruptedSessions <= 0) return;
+    if (!config.resumeInterruptedTurns || config.maxInterruptedSessions <= 0) {
+      await recordEvent(config, { event: 'interrupted-skip', reason: 'disabled' });
+      return;
+    }
 
     const persistence = typeof ctx.get === 'function' ? ctx.get('sessionPersistence') : undefined;
     if (persistence === undefined || typeof persistence.list !== 'function') {
-      log.info('no session persistence service; interrupted-turn recovery is unavailable');
+      // Leave the scan state alone so the next start catches up.
+      await recordEvent(config, { event: 'interrupted-skip', reason: 'no-persistence' });
       return;
     }
 
@@ -380,7 +393,11 @@ function startCrashWatch(ctx, deps) {
     try {
       snapshots = await persistence.list();
     } catch (error) {
-      log.warn(`could not list stored sessions: ${safeErrorMessage(error)}`);
+      await recordEvent(config, {
+        event: 'interrupted-skip',
+        reason: 'list-failed',
+        message: safeErrorMessage(error),
+      });
       return;
     }
 
@@ -411,9 +428,14 @@ function startCrashWatch(ctx, deps) {
     await recordEvent(config, {
       event: 'interrupted-scan',
       reason: plan.reason,
+      since: new Date(plan.since).toISOString(),
+      until: new Date(plan.until).toISOString(),
       candidates: candidates.length,
       targets: targets.map((entry) => entry.sessionId),
     });
+    // Only a completed scan advances the anchor; a skipped or failed one must
+    // stay recoverable on the next start.
+    await writeScanState(scanStateFile, { at: new Date().toISOString(), bootId }).catch(() => {});
     const resumed = [];
     for (const [index, target] of targets.entries()) {
       try {
