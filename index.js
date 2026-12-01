@@ -885,7 +885,8 @@ async function runTool(ctx, rawArgs, exec, deps) {
   if (exec.signal?.aborted) return fail('cancelled', '重启请求在安排前被取消，未重启。');
 
   const continuationId = randomUUID();
-  const goal = config.resumeGoals ? await resolveGoalFor(ctx, agent, targetSessionId) : null;
+  const resolved = config.resumeGoals ? await resolveGoalFor(ctx, agent, targetSessionId) : { goal: null, source: 'disabled' };
+  const goal = resolved.goal;
   let entry;
   try {
     entry = await deps.schedule.create(
@@ -965,6 +966,9 @@ async function runTool(ctx, rawArgs, exec, deps) {
       event: 'reboot-spawned',
       scheduleId: String(entry.id),
       delaySeconds: config.rebootDelaySeconds,
+      goal: publicGoal(goal),
+      goalSource: resolved.source,
+      goalProbe: resolved.probe ?? null,
     });
     await markExpectedExit(config, log);
     spawnReboot(config, log);
@@ -1078,21 +1082,25 @@ async function resolveGoalFor(ctx, callerAgent, sessionId) {
       }
     })();
   const live = await readActiveGoal(ctx, agent);
-  if (live !== null) return live;
-  // Fall back to the durable log: the service is unavailable for sessions with
-  // no live agent, and the log is the only authority anyway.
+  if (live !== null) return { goal: live, source: 'service' };
+  // Fall back to the durable log: the service may be out of reach from the
+  // agent scope, and the log is the only authority anyway.
+  const probe = { service: agent === undefined ? 'no-agent' : 'no-goal' };
   try {
     const persistence = typeof ctx?.get === 'function' ? ctx.get('sessionPersistence') : undefined;
-    if (persistence === undefined || typeof persistence.open !== 'function') return null;
+    if (persistence === undefined || typeof persistence.open !== 'function') {
+      return { goal: null, source: 'no-persistence', probe };
+    }
     const handle = await persistence.open(sessionId, 'read');
     try {
       const read = await handle.read(0, undefined);
-      return readGoalFromEvents(Array.isArray(read?.events) ? read.events : []);
+      const goal = readGoalFromEvents(Array.isArray(read?.events) ? read.events : []);
+      return { goal, source: goal === null ? 'log-none' : 'log', probe };
     } finally {
       await handle.close?.().catch(() => {});
     }
-  } catch {
-    return null;
+  } catch (error) {
+    return { goal: null, source: 'log-failed', probe: { ...probe, error: safeErrorMessage(error) } };
   }
 }
 
@@ -1430,7 +1438,8 @@ async function runColdBoot(ctx, rawArgs, exec, deps) {
   }
 
   const continuationId = randomUUID();
-  const goal = config.resumeGoals ? await resolveGoalFor(ctx, agent, targetSessionId) : null;
+  const resolved = config.resumeGoals ? await resolveGoalFor(ctx, agent, targetSessionId) : { goal: null, source: 'disabled' };
+  const goal = resolved.goal;
   const fallbackSeconds = coldBoot.shutdownGraceSeconds
     + coldBoot.powerCutDelaySeconds
     + coldBoot.outageSeconds
@@ -1501,6 +1510,9 @@ async function runColdBoot(ctx, rawArgs, exec, deps) {
     targetSessionId: String(targetSessionId),
     plugHost: plug.host,
     restoreMode: coldBoot.restore.mode,
+    goal: publicGoal(goal),
+    goalSource: resolved.source,
+    goalProbe: resolved.probe ?? null,
   });
 
   // Arm the out-of-band power cycle before the machine loses the ability to
