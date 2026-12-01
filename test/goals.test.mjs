@@ -15,6 +15,7 @@ import {
   publicGoal,
   readActiveGoal,
   readGoalFromEvents,
+  readGoalProjection,
 } from '../lib/goals.js';
 
 /**
@@ -218,4 +219,50 @@ test('the goal-only continuation asks for an explicit rearm', async () => {
   assert.match(prompt, new RegExp(goal.id));
   assert.match(prompt, /`update_goal` with `action: "resume"`/);
   assert.match(prompt, /If the reported phase is no longer `active`/);
+});
+
+test('the projection is a fallback when the service is unreachable', async () => {
+  const session = { id: 's' };
+  const ctx = {
+    get: (name) => {
+      if (name === 'goals') return undefined;
+      if (name === 'sessionProjections') {
+        return {
+          snapshot: (target, keys) => {
+            assert.equal(target, session);
+            assert.deepEqual(keys, ['goal']);
+            return {
+              asOfSeq: 7,
+              values: {
+                goal: {
+                  goal: { id: 'goal-7', revision: 3, objective: 'finish the migration', phase: 'active', maxGoalRounds: 256 },
+                  roundsStarted: 5,
+                  createdAt: 1,
+                  updatedAt: 2,
+                },
+              },
+            };
+          },
+        };
+      }
+      return undefined;
+    },
+  };
+  const goal = readGoalProjection(ctx, { session });
+  assert.equal(goal.id, 'goal-7');
+  assert.equal(goal.roundsStarted, 5);
+
+  // A paused goal is not resumable.
+  const paused = {
+    get: () => ({
+      snapshot: () => ({
+        values: { goal: { goal: { id: 'g', revision: 1, objective: 'x', phase: 'paused', maxGoalRounds: 1 }, roundsStarted: 0 } },
+      }),
+    }),
+  };
+  assert.equal(readGoalProjection(paused, { session }), null);
+  // A composition without the registry is inert.
+  assert.equal(readGoalProjection({ get: () => undefined }, { session }), null);
+  assert.equal(readGoalProjection({}, { session }), null);
+  assert.equal(readGoalProjection(ctx, undefined), null);
 });

@@ -49,6 +49,7 @@ import {
   publicGoal,
   readActiveGoal,
   readGoalFromEvents,
+  readGoalProjection,
 } from './lib/goals.js';
 import { buildOtherSessionPrompt, collectOtherBusySessions } from './lib/other-sessions.js';
 import { armJumpRestore, buildPowerRequest, preflightJump } from './lib/jump-host.js';
@@ -1083,8 +1084,11 @@ async function resolveGoalFor(ctx, callerAgent, sessionId) {
     })();
   const live = await readActiveGoal(ctx, agent);
   if (live !== null) return { goal: live, source: 'service' };
-  // Fall back to the durable log: the service may be out of reach from the
-  // agent scope, and the log is the only authority anyway.
+  // The goal service may be out of reach from the agent scope; its projection
+  // is folded from the same in-memory log and needs no service lookup.
+  const projected = readGoalProjection(ctx, agent);
+  if (projected !== null) return { goal: projected, source: 'projection' };
+  // Last resort: the durable log, which is the only authority anyway.
   const probe = { service: agent === undefined ? 'no-agent' : 'no-goal' };
   try {
     const persistence = typeof ctx?.get === 'function' ? ctx.get('sessionPersistence') : undefined;
