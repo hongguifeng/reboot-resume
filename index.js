@@ -407,8 +407,20 @@ function startGoalRearm(ctx, deps) {
         log.info(`rearmed goal ${intent.goalId} for ${sessionId} after the restart`);
       } catch (error) {
         const message = safeErrorMessage(error);
-        // Already armed: the goal never lost its activation.
-        if (/already active and armed/.test(message)) {
+        // The host and the agent scope both run this watcher, and each resume
+        // bumps the revision, so the loser sees a stale ref for a goal that is
+        // already armed. Treat "armed now" as success instead of a failure.
+        let armedNow = false;
+        try {
+          let view = goals.get(agent);
+          if (view !== null && typeof view === 'object' && typeof view.then === 'function') view = await view;
+          armedNow = view !== null && view !== undefined
+            && view.id === intent.goalId
+            && view.activation === 'armed';
+        } catch {
+          armedNow = false;
+        }
+        if (/already active and armed/.test(message) || armedNow) {
           await clearRearmIntent(file, sessionId).catch(() => {});
           await recordEvent(config, { event: 'goal-rearmed', sessionId, goalId: intent.goalId, already: true });
           continue;
