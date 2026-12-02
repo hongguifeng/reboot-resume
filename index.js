@@ -257,6 +257,9 @@ export function apply(ctx, rawConfig = {}) {
     if (config.toolOnly) {
       registerTool(scoped, deps);
       registerPromptSection(scoped, deps);
+      // The agent-facing scope is where the goal service was confirmed to be
+      // reachable, so restore activation from here as well as from the host.
+      scoped.effect(() => startGoalRearm(scoped, deps), 'reboot-resume: goal rearm (tool)');
       // The tools run in this scope, so record what it can actually reach: the
       // goal capture depends on it and a missing service fails silently.
       const probe = {};
@@ -359,6 +362,7 @@ function startGoalRearm(ctx, deps) {
   const file = path.join(config.pendingDir, 'goal-rearm.json');
   let timer = null;
   let stopped = false;
+  let unavailableReported = false;
   const failures = new Map();
 
   /** Try every intent whose session now has a live agent. */
@@ -374,7 +378,19 @@ function startGoalRearm(ctx, deps) {
     }
     const goals = typeof ctx.get === 'function' ? ctx.get('goals') : undefined;
     const registry = typeof ctx.get === 'function' ? ctx.get('agents') : undefined;
-    if (typeof goals?.resume !== 'function' || typeof registry?.get !== 'function') return;
+    if (typeof goals?.resume !== 'function' || typeof registry?.get !== 'function') {
+      if (!unavailableReported) {
+        unavailableReported = true;
+        await recordEvent(config, {
+          event: 'goal-rearm-unavailable',
+          hasGoals: goals !== undefined,
+          hasResume: typeof goals?.resume === 'function',
+          hasRegistry: typeof registry?.get === 'function',
+          scope: config.toolOnly ? 'tool' : 'host',
+        });
+      }
+      return;
+    }
     for (const [sessionId, intent] of intents) {
       const agent = registry.get(sessionId);
       if (agent === undefined) continue;
