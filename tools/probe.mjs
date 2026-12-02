@@ -26,8 +26,10 @@ import {
   fetchCaptcha,
   listDevices,
   login,
+  loginWithPassToken,
   maskToken,
   parseCookieHeader,
+  readBrowserCookies,
   sessionFromParts,
 } from '../lib/xiaomi-cloud.js';
 
@@ -221,6 +223,32 @@ async function commandSession(flags) {
   }
 }
 
+/**
+ * Renew the service ticket from the browser's long-lived cookies.
+ *
+ * `passToken` outlives the service ticket by far, so this usually avoids both
+ * the password flow and the captcha that flow can demand.
+ *
+ * @param flags - Optional `--cookie "passToken=…; userId=…"`.
+ */
+async function commandRefresh(flags) {
+  const explicit = typeof flags.cookie === 'string' ? parseCookieHeader(flags.cookie) : null;
+  const cached = await readCache(cacheFile());
+  const cookies = explicit ?? (await readBrowserCookies()).cookies;
+  if (cookies.passToken === undefined) {
+    throw new Error(
+      '没有找到 passToken：请先在浏览器登录小米账号，或用 --cookie "passToken=…; userId=…" 指定',
+    );
+  }
+  log.info('用浏览器 passToken 续期 serviceToken');
+  const session = await loginWithPassToken({
+    cookies,
+    ssecurity: cached?.session?.ssecurity ?? '',
+  });
+  log.info(`续期成功：userId ${session.userId}，serviceToken ${session.serviceToken.length} 字符`);
+  await persistDevices(session);
+}
+
 /** List cached devices. */
 async function commandList() {
   const cache = await readCache(cacheFile());
@@ -273,6 +301,9 @@ try {
       break;
     case 'session':
       await commandSession(flags);
+      break;
+    case 'refresh':
+      await commandRefresh(flags);
       break;
     case 'list':
       await commandList();

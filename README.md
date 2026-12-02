@@ -478,6 +478,33 @@ Unfinished tool calls have unknown results. Before retrying anything that may ha
 局限：只处理"日志末尾 turn 未闭合"的会话；一个崩溃前刚结束、但工具结果未落盘的 turn 不会被识别
 （那种情况下 DSH 自己的 repair 也只补 turn/end，不会重跑）。
 
+## 小米云端会话续期
+
+冷启动的跳板机模式要用云端会话给"上电请求"签名。`serviceToken` 只有几天有效期，过期后冷启动会
+被挡在预检这一步：
+
+```
+未执行重启（cold_boot_blocked）：冷启动被拒绝：小米云端会话不可用：
+Xiaomi device API HTTP 426: {"code":0,"message":"SERVICETOKEN_EXPIRED"}
+```
+
+浏览器里的 `passToken` 存活得久得多，所以插件会**自动续期**：预检失败且错误是会话过期时，
+从本机 Firefox 的 `cookies.sqlite` 读出 `passToken`，走一遍 SSO 换取新的 `serviceToken` +
+`ssecurity`，写回缓存后重试一次。续期成功会在工具结果的步骤里注明。
+
+手动续期：
+
+```bash
+node tools/probe.mjs refresh            # 自动找 Firefox profile
+node tools/probe.mjs refresh --cookie "passToken=…; userId=…"
+```
+
+注意：**新的 `serviceToken` 必须配新的 `ssecurity`**。早期实现让缓存里的旧 `ssecurity` 覆盖新值，
+表现为 `HTTP 400 invalid signature`——两者是同时签发的，不能混用。
+
+如果连 `passToken` 也失效了（浏览器里已退出登录），续期会失败并如实报错，此时需要在浏览器重新登录
+小米账号，再用 `probe.mjs refresh`。
+
 ## polkit 权限（重启 / 关机被挡时看这里）
 
 `system_reboot` / `system_cold_boot` 执行前都会用 `busctl ... CanReboot` / `CanPowerOff` 预检。

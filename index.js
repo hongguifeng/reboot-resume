@@ -54,7 +54,13 @@ import {
 } from './lib/goals.js';
 import { buildOtherSessionPrompt, collectOtherBusySessions } from './lib/other-sessions.js';
 import { armJumpRestore, buildPowerRequest, preflightJump } from './lib/jump-host.js';
-import { plugStatus, readCache, resolvePlug } from './lib/plug.js';
+import {
+  isSessionExpired,
+  plugStatus,
+  readCache,
+  refreshCloudSession,
+  resolvePlug,
+} from './lib/plug.js';
 import { cloudGetProperty } from './lib/xiaomi-cloud.js';
 
 /** Loader plugin name. */
@@ -1344,15 +1350,37 @@ async function runColdBoot(ctx, rawArgs, exec, deps) {
     if (jumpSession === null) {
       plan.blockers.push('跳板机模式需要小米云端会话：请先运行 tools/probe.mjs session 缓存会话（上电请求要用它签名）。');
     } else if (plug !== undefined && plug.did !== '') {
+      const probe = async (session) => cloudGetProperty({
+        session,
+        did: plug.did,
+        siid: plug.switchSpec.siid,
+        piid: plug.switchSpec.piid,
+      });
       try {
-        await cloudGetProperty({
-          session: jumpSession,
-          did: plug.did,
-          siid: plug.switchSpec.siid,
-          piid: plug.switchSpec.piid,
-        });
+        await probe(jumpSession);
       } catch (error) {
-        plan.blockers.push(`小米云端会话不可用：${safeErrorMessage(error)}`);
+        // The service ticket expires within days; the browser's passToken
+        // outlives it, so try one silent renewal before giving up.
+        let renewed = null;
+        if (isSessionExpired(error)) {
+          try {
+            renewed = await refreshCloudSession({ cacheFile: coldBoot.cacheFile, log });
+          } catch (renewError) {
+            log.warn(`could not renew the cloud session: ${safeErrorMessage(renewError)}`);
+          }
+        }
+        let recovered = false;
+        if (renewed !== null) {
+          try {
+            await probe(renewed);
+            jumpSession = renewed;
+            recovered = true;
+            plan.steps.push('小米云端会话已用浏览器 passToken 自动续期');
+          } catch (retryError) {
+            log.warn(`cloud session still unusable after renewal: ${safeErrorMessage(retryError)}`);
+          }
+        }
+        if (!recovered) plan.blockers.push(`小米云端会话不可用：${safeErrorMessage(error)}`);
       }
     } else {
       plan.blockers.push('跳板机模式需要插座的 did（云端设备 id），当前插座信息里没有。');

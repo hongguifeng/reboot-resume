@@ -247,3 +247,11 @@ test('restore command reports a non-zero exit instead of throwing', async () => 
   assert.equal(outcome.ok, false);
   assert.match(outcome.detail, /boom/);
 });
+
+test('an expired service ticket is recognised as renewable', async () => {
+  const { isSessionExpired } = await import('../lib/plug.js');
+  assert.equal(isSessionExpired(new Error('Xiaomi device API HTTP 426: {"code":0,"message":"SERVICETOKEN_EXPIRED"}')), true);
+  assert.equal(isSessionExpired(new Error('Xiaomi device API HTTP 401: {"code":1,"message":"auth error"}')), true);
+  assert.equal(isSessionExpired(new Error('get_prop returned code -9999')), false);
+  assert.equal(isSessionExpired('ENOTFOUND'), false);
+});
