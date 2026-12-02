@@ -14,8 +14,11 @@ import {
   buildGoalResumePrompt,
   publicGoal,
   readActiveGoal,
+  clearRearmIntent,
   readGoalFromEvents,
   readGoalProjection,
+  readRearmIntents,
+  writeRearmIntents,
 } from '../lib/goals.js';
 
 /**
@@ -265,4 +268,32 @@ test('the projection is a fallback when the service is unreachable', async () =>
   assert.equal(readGoalProjection({ get: () => undefined }, { session }), null);
   assert.equal(readGoalProjection({}, { session }), null);
   assert.equal(readGoalProjection(ctx, undefined), null);
+});
+
+test('rearm intents round-trip, expire, and clear one by one', async () => {
+  const fs = await import('node:fs/promises');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'goal-rearm-'));
+  const file = path.join(directory, 'goal-rearm.json');
+  try {
+    await writeRearmIntents(file, [
+      { sessionId: 's-1', goalId: 'goal-1', revision: 9 },
+      { sessionId: 's-2', goalId: 'goal-2', revision: 3 },
+    ]);
+    const read = await readRearmIntents(file);
+    assert.equal(read.size, 2);
+    assert.equal(read.get('s-1').revision, 9);
+
+    await clearRearmIntent(file, 's-1');
+    const left = await readRearmIntents(file);
+    assert.deepEqual([...left.keys()], ['s-2']);
+
+    // Old intents are dropped rather than rearming a goal long after the fact.
+    const stale = [{ sessionId: 's-3', goalId: 'goal-3', revision: 1, at: new Date(Date.now() - 3600 * 1000).toISOString() }];
+    await fs.writeFile(file, JSON.stringify(stale));
+    assert.equal((await readRearmIntents(file)).size, 0);
+  } finally {
+    await fs.rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
+  }
 });

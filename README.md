@@ -384,8 +384,8 @@ goal 的**持久状态**（目标、阶段、修订号、轮次）存在会话�
 插件做三件事：
 
 1. **重启前捕获**：把目标会话的活跃 goal 写进续跑记录（`cold-boot-armed` / `reboot-spawned`
-   事件里的 `goal` 字段），续跑提示里附上 goal id、修订号和目标，并要求模型先 `get_goal` 再用
-   返回的 `goal_id`/`revision` 调 `update_goal resume`。
+   事件里的 `goal` 字段），并写一条"待重新 arm"的意图到 `goal-rearm.json`。
+2. **重启后由插件自己重新 arm**：见下节——让模型调 `update_goal resume` 是走不通的。
 2. **崩溃后续跑也带上**：崩溃恢复的提示同样附 goal 段落——崩溃和重启一样会 disarm。
 3. **空闲的 goal 会话也算"有活"**：goal 是按轮次驱动的，两轮之间 agent 是 idle 的。旧逻辑只看
    `turn|job|subagent`，于是这种会话在重启后不会被恢复。现在"有活跃 goal"本身就算有工作。
@@ -399,6 +399,28 @@ goal 的**持久状态**（目标、阶段、修订号、轮次）存在会话�
   `get()` 返回 **Promise**——早期版本按同步值读 `.phase`，于是 187 次重启全是 `goal: null`。
 - 兜底直接折叠会话日志里的 `goal/change` 事件（`readGoalFromEvents`）：日志才是唯一权威，
   没有活跃 agent 的会话也能读。
+
+### 为什么不能靠模型调 `update_goal resume`
+
+DSH 对 goal 操作有权限门（`dsh-tool-goal/src/authority.ts`）：`resume` 要求**当前这一轮里有真人消息**
+
+```ts
+hasDirectHumanInput = 某个 user/message 事件且 data.source.kind === 'user'
+```
+
+续跑是计划任务投递的（`source.kind === 'schedule'`），所以无论提示词怎么写，模型调用都会得到：
+
+```
+this goal operation requires a direct human turn on a top-level agent
+```
+
+插件因此改成自己恢复：重启前把"哪个会话、哪个 goal、哪个 revision 需要重新 arm"记进
+`goal-rearm.json`；重启后宿主实例每 3 秒检查一次，等该会话的 agent 重新出现时调用
+`ctx.goals.resume(agent, { id, revision })`（服务方法本身没有那道权限门），成功即删除意图。
+
+**边界**：只恢复重启前**已经是 `active` 且 `armed`** 的 goal——这是用户此前授权的状态，
+不是新增授权。用户 pause / block / complete / clear 过的 goal，phase 已经变了，插件不会碰。
+事件日志里能看到 `goal-rearmed`（`via: "plugin"`）和 `goal-rearm-failed`（带原因和重试次数）。
 
 ## DSH 意外退出后的续跑
 

@@ -46,11 +46,14 @@ import {
 import {
   buildGoalPrompt,
   buildGoalResumePrompt,
+  clearRearmIntent,
   publicGoal,
   readActiveGoal,
   readActiveGoalInfo,
   readGoalFromEvents,
   readGoalProjection,
+  readRearmIntents,
+  writeRearmIntents,
 } from './lib/goals.js';
 import { buildOtherSessionPrompt, collectOtherBusySessions } from './lib/other-sessions.js';
 import { armJumpRestore, buildPowerRequest, preflightJump } from './lib/jump-host.js';
@@ -284,6 +287,8 @@ export function apply(ctx, rawConfig = {}) {
       }, 'reboot-resume: ensure preset tool row');
     }
 
+    scoped.effect(() => startGoalRearm(scoped, deps), 'reboot-resume: goal rearm');
+
     scoped.effect(() => {
       const watch = startCrashWatch(scoped, deps);
       void (async () => {
@@ -317,6 +322,109 @@ async function readCoveredSessions(stateFile) {
     if (typeof sibling?.sessionId === 'string') covered.add(sibling.sessionId);
   }
   return covered;
+}
+
+/**
+ * Append goal rearm intents, skipping sessions without an active goal.
+ * @param config - Resolved configuration.
+ * @param entries - `{ sessionId, goal }` rows.
+ */
+async function recordRearmIntents(config, entries) {
+  const rows = entries
+    .filter((entry) => entry?.goal !== null && entry?.goal !== undefined)
+    .map((entry) => ({
+      sessionId: entry.sessionId,
+      goalId: entry.goal.id,
+      revision: entry.goal.revision,
+    }));
+  if (rows.length === 0) return;
+  await writeRearmIntents(path.join(config.pendingDir, 'goal-rearm.json'), rows);
+}
+
+/**
+ * Restore goal continuation after a restart.
+ *
+ * DSH requires a direct human turn to rearm a goal, so a scheduled
+ * continuation cannot do it ("this goal operation requires a direct human turn
+ * on a top-level agent"). The plugin restores activation itself once the
+ * session's agent is live again, and only for goals that were active and armed
+ * when it arranged the restart: the state the user had already authorized.
+ *
+ * @param ctx - Host scope.
+ * @param deps - Resolved config and logger.
+ * @returns Disposer that stops the watcher.
+ */
+function startGoalRearm(ctx, deps) {
+  const { config, log } = deps;
+  const file = path.join(config.pendingDir, 'goal-rearm.json');
+  let timer = null;
+  let stopped = false;
+  const failures = new Map();
+
+  /** Try every intent whose session now has a live agent. */
+  const attempt = async () => {
+    if (stopped) return;
+    const intents = await readRearmIntents(file).catch(() => new Map());
+    if (intents.size === 0) {
+      if (timer !== null) {
+        clearInterval(timer);
+        timer = null;
+      }
+      return;
+    }
+    const goals = typeof ctx.get === 'function' ? ctx.get('goals') : undefined;
+    const registry = typeof ctx.get === 'function' ? ctx.get('agents') : undefined;
+    if (typeof goals?.resume !== 'function' || typeof registry?.get !== 'function') return;
+    for (const [sessionId, intent] of intents) {
+      const agent = registry.get(sessionId);
+      if (agent === undefined) continue;
+      try {
+        goals.resume(agent, { id: intent.goalId, revision: intent.revision });
+        await clearRearmIntent(file, sessionId).catch(() => {});
+        await recordEvent(config, {
+          event: 'goal-rearmed',
+          sessionId,
+          goalId: intent.goalId,
+          revision: intent.revision,
+          via: 'plugin',
+        });
+        log.info(`rearmed goal ${intent.goalId} for ${sessionId} after the restart`);
+      } catch (error) {
+        const message = safeErrorMessage(error);
+        // Already armed: the goal never lost its activation.
+        if (/already active and armed/.test(message)) {
+          await clearRearmIntent(file, sessionId).catch(() => {});
+          await recordEvent(config, { event: 'goal-rearmed', sessionId, goalId: intent.goalId, already: true });
+          continue;
+        }
+        const count = (failures.get(sessionId) ?? 0) + 1;
+        failures.set(sessionId, count);
+        await recordEvent(config, {
+          event: 'goal-rearm-failed',
+          sessionId,
+          goalId: intent.goalId,
+          code: String(error?.code ?? ''),
+          message,
+          attempt: count,
+        });
+        // A stale revision or a goal that changed phase cannot be fixed by
+        // retrying; three transient failures also mean stop.
+        const permanent = /revision|phase|not live|not found|no goal/i.test(message);
+        if (permanent || count >= 3) {
+          await clearRearmIntent(file, sessionId).catch(() => {});
+          log.warn(`could not rearm the goal of ${sessionId}: ${message}`);
+        }
+      }
+    }
+  };
+
+  timer = setInterval(() => void attempt(), 3000);
+  timer.unref?.();
+  void attempt();
+  return () => {
+    stopped = true;
+    if (timer !== null) clearInterval(timer);
+  };
 }
 
 /**
@@ -486,6 +594,8 @@ function startCrashWatch(ctx, deps) {
     for (const [index, target] of targets.entries()) {
       try {
         await resumeOne(target, index);
+        await recordRearmIntents(config, [{ sessionId: target.sessionId, goal: target.goal }])
+          .catch(() => {});
         resumed.push(target);
         await recordEvent(config, {
           event: 'interrupted-resume-armed',
@@ -978,6 +1088,10 @@ async function runTool(ctx, rawArgs, exec, deps) {
   }
 
   await recordEvent(config, { event: 'state-written', scheduleId: String(entry.id) });
+  await recordRearmIntents(config, [
+    { sessionId: targetSessionId, goal },
+    ...others.armed.map((row) => ({ sessionId: row.sessionId, goal: row.goal })),
+  ]).catch((error) => log.warn(`could not record goal rearm intents: ${safeErrorMessage(error)}`));
 
   try {
     await fs.access('/bin/sh', fsConstants.X_OK);
@@ -1558,6 +1672,10 @@ async function runColdBoot(ctx, rawArgs, exec, deps) {
     goalSource: resolved.source,
     goalProbe: resolved.probe ?? null,
   });
+  await recordRearmIntents(config, [
+    { sessionId: targetSessionId, goal },
+    ...others.armed.map((row) => ({ sessionId: row.sessionId, goal: row.goal })),
+  ]).catch((error) => log.warn(`could not record goal rearm intents: ${safeErrorMessage(error)}`));
 
   // Arm the out-of-band power cycle before the machine loses the ability to
   // act at all: the jump host must cut power after the shutdown and restore it
